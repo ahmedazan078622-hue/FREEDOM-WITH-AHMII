@@ -209,7 +209,7 @@ def _find_1h_divergence(
         if len(between_closes) > 0 and np.min(between_closes) < curr_low:
             continue
 
-        bar_diff = max(1, curr_idx - prev_idx)
+        bar_diff = max(1, int(curr_idx - prev_idx))
 
         # CASE A: REGULAR BULLISH (Oversold Reversal)
         if rsi_min <= curr_rsi <= rsi_max:
@@ -368,7 +368,7 @@ def dashboard() -> str:
   <title>Freedom With Ahmii — Live Bullish Divergence Scanner</title>
   <style>
     body { font-family: system-ui, -apple-system, sans-serif; background: #0b0f19; color: #e5e7eb; margin: 0; padding: 20px; }
-    .wrap { max-width: 1080px; margin: 0 auto; }
+    .wrap { max-width: 1140px; margin: 0 auto; }
     .header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 16px; }
     h1 { font-size: 1.35rem; margin: 0; color: #38bdf8; }
     .controls { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
@@ -386,6 +386,7 @@ def dashboard() -> str:
     .badge { padding: 4px 8px; border-radius: 6px; font-size: 0.78rem; font-weight: 700; }
     .reg { background: #064e3b; color: #6ee7b7; }
     .hid { background: #1e3a8a; color: #93c5fd; }
+    .candles-pill { background: #1f2937; color: #fbbf24; padding: 3px 8px; border-radius: 6px; font-weight: 600; font-size: 0.82rem; }
     .empty { text-align: center; padding: 36px; color: #9ca3af; }
   </style>
 </head>
@@ -408,11 +409,12 @@ def dashboard() -> str:
           <th>1H RSI (Prev &rarr; Now)</th>
           <th>30m RSI</th>
           <th>Lows (Prev &rarr; Now)</th>
+          <th>Candles</th>
           <th>Detected (PKT)</th>
         </tr>
       </thead>
       <tbody id="rows">
-        <tr><td colspan="7" class="empty">Click "Start Scan" button above to begin scanning.</td></tr>
+        <tr><td colspan="8" class="empty">Click "Start Scan" button above to begin scanning.</td></tr>
       </tbody>
     </table>
   </div>
@@ -444,8 +446,8 @@ def dashboard() -> str:
         const rows = document.getElementById('rows');
         if (!data.signals || data.signals.length === 0) {
           rows.innerHTML = running
-            ? '<tr><td colspan="7" class="empty">Scanning markets for high-accuracy setups... (Auto-refreshing every 5s)</td></tr>'
-            : '<tr><td colspan="7" class="empty">Scanner stopped. Click "Start Scan" to start scanning.</td></tr>';
+            ? '<tr><td colspan="8" class="empty">Scanning markets for high-accuracy setups... (Auto-refreshing every 5s)</td></tr>'
+            : '<tr><td colspan="8" class="empty">Scanner stopped. Click "Start Scan" to start scanning.</td></tr>';
           return;
         }
         rows.innerHTML = data.signals.map(s => {
@@ -457,6 +459,7 @@ def dashboard() -> str:
             <td>${s.rsi_prev} &rarr; <strong>${s.rsi_now}</strong></td>
             <td><strong>${s.rsi_30m}</strong></td>
             <td>${s.low_prev} &rarr; ${s.low_now}</td>
+            <td><span class="candles-pill">${s.candles} candles</span></td>
             <td>${s.detected_at}</td>
           </tr>`;
         }).join('');
