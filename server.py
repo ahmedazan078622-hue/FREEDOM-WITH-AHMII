@@ -1,113 +1,130 @@
 def _find_1h_divergence(
     df_1h: pd.DataFrame,
-    min_bars: int = 4,
-    max_bars: int = 65,
-    rsi_min: float = 25.0,
-    rsi_max: float = 42.0,
+    df_30m: pd.DataFrame,
+    min_bars: int = 5,
+    max_bars: int = 60,
+    rsi_min: float = 22.0,
+    rsi_max: float = 40.0,
 ) -> Optional[Dict[str, Any]]:
-    if df_1h.empty or len(df_1h) < max_bars + 20:
+    # 1. Data validation: 1H aur 30m dono zaroori hain
+    if df_1h is None or df_1h.empty or len(df_1h) < 210:
+        return None
+    if df_30m is None or df_30m.empty or len(df_30m) < 20:
         return None
 
     rsi_1h_s = calculate_rsi(df_1h["close"], 14)
+    rsi_30m_s = calculate_rsi(df_30m["close"], 14)
+    ema_200_s = df_1h["close"].ewm(span=200, adjust=False).mean()
+
+    opens = df_1h["open"].to_numpy(dtype=float)
     lows = df_1h["low"].to_numpy(dtype=float)
     highs = df_1h["high"].to_numpy(dtype=float)
     closes = df_1h["close"].to_numpy(dtype=float)
     rsis = rsi_1h_s.to_numpy(dtype=float)
+    ema200 = ema_200_s.to_numpy(dtype=float)
 
     live_idx = len(df_1h) - 1
     prev_closed_idx = len(df_1h) - 2
 
-    live_rsi_1h = float(rsis[live_idx])
-    closed_rsi_1h = float(rsis[prev_closed_idx])
-    if np.isnan(live_rsi_1h) or np.isnan(closed_rsi_1h):
+    live_rsi = float(rsis[live_idx])
+    closed_rsi = float(rsis[prev_closed_idx])
+    rsi_30m = float(rsi_30m_s.iloc[-1])
+
+    if np.isnan(live_rsi) or np.isnan(closed_rsi) or np.isnan(rsi_30m):
         return None
 
-    if not (rsi_min <= live_rsi_1h <= rsi_max):
+    # 2. STRICT RULE: 30m RSI har haal mein 1H RSI se zyada hona chahiye (warna no signal)
+    if rsi_30m <= live_rsi:
         return None
 
-    # Current swing low (latest closed candle or live candle if lower)
-    curr_idx = live_idx if lows[live_idx] <= lows[prev_closed_idx] else prev_closed_idx
+    # 3. 1H RSI bounce confirmation (kam az kam 1.5 point upar mud raha ho)
+    if (live_rsi - closed_rsi) < 1.5:
+        return None
+
+    # 4. Bullish Candle Confirmation (Green candle ya strong lower-wick rejection)
+    c_open = opens[prev_closed_idx]
+    c_close = closes[prev_closed_idx]
+    c_low = lows[prev_closed_idx]
+    c_high = highs[prev_closed_idx]
+    candle_range = max(c_high - c_low, 1e-9)
+    lower_wick = min(c_open, c_close) - c_low
+
+    is_green_candle = c_close > c_open
+    is_pinbar_rejection = (lower_wick / candle_range) >= 0.45
+    if not (is_green_candle or is_pinbar_rejection):
+        return None
+
+    # 5. Volume check (agar volume column mojood ho to dead volume ignore karein)
+    if "volume" in df_1h.columns:
+        vols = df_1h["volume"].to_numpy(dtype=float)
+        avg_vol = float(np.mean(vols[-22:-2]))
+        if avg_vol > 0 and vols[prev_closed_idx] < (avg_vol * 0.7):
+            return None
+
+    # Current swing low
+    curr_idx = live_idx if lows[live_idx] < lows[prev_closed_idx] else prev_closed_idx
     curr_low = float(lows[curr_idx])
     curr_rsi = float(rsis[curr_idx])
     if np.isnan(curr_rsi):
         return None
 
-    # Bullish RSI direction: current/live RSI higher than prior swing/closed RSI
-    if not (live_rsi_1h > closed_rsi_1h and live_rsi_1h > curr_rsi):
-        return None
+    is_uptrend = closes[prev_closed_idx] > ema200[prev_closed_idx]
 
-    for prev_idx in range(curr_idx - min_bars, max(2, curr_idx - max_bars), -1):
-        left_slice = lows[max(0, prev_idx - 2) : prev_idx]
-        right_slice = lows[prev_idx + 1 : min(len(lows), prev_idx + 3)]
-        if len(left_slice) == 0 or len(right_slice) == 0:
+    # 6. Pichle strong pivot lows dhoondhein (left 2 & right 2 candles check)
+    start_idx = max(2, curr_idx - max_bars)
+    end_idx = curr_idx - min_bars
+
+    for i in range(end_idx, start_idx - 1, -1):
+        if np.isnan(rsis[i]):
             continue
 
-        is_pivot_low = (
-            lows[prev_idx] <= float(np.min(left_slice))
-            and lows[prev_idx] <= float(np.min(right_slice))
-        )
-        if not is_pivot_low:
+        # Strong Swing Low check
+        if not (
+            lows[i] <= lows[i - 1]
+            and lows[i] <= lows[i - 2]
+            and lows[i] < lows[i + 1]
+            and lows[i] < lows[i + 2]
+        ):
             continue
 
-        prev_low = float(lows[prev_idx])
-        prev_rsi = float(rsis[prev_idx])
-        if np.isnan(prev_rsi):
+        prev_low = float(lows[i])
+        prev_rsi = float(rsis[i])
+
+        # Clean structure check: beech ki kisi candle ne current low ke neeche close na kiya ho
+        between_closes = closes[i + 1 : curr_idx]
+        if len(between_closes) > 0 and np.min(between_closes) < curr_low:
             continue
 
-        # Price makes a lower low (or equal/slightly lower low)
-        if curr_low > prev_low * 1.001:
-            continue
+        # --- CASE A: REGULAR BULLISH (Oversold Reversal) ---
+        if rsi_min <= curr_rsi <= rsi_max:
+            price_drop_pct = (prev_low - curr_low) / prev_low
+            rsi_gain = curr_rsi - prev_rsi
+            if price_drop_pct >= 0.0025 and rsi_gain >= 3.0:
+                return {
+                    "type": "REGULAR_BULLISH",
+                    "prev_low": prev_low,
+                    "curr_low": curr_low,
+                    "prev_rsi": round(prev_rsi, 2),
+                    "curr_rsi": round(curr_rsi, 2),
+                    "live_rsi": round(live_rsi, 2),
+                    "rsi_30m": round(rsi_30m, 2),
+                    "bars_apart": int(curr_idx - i),
+                }
 
-        # RSI makes a higher low (bullish divergence)
-        if curr_rsi <= prev_rsi + 0.5:
-            continue
-
-        # Ensure there was a meaningful bounce/reaction between the two lows
-        if prev_idx + 1 < curr_idx:
-            mid_high = float(np.max(highs[prev_idx + 1 : curr_idx + 1]))
-            if mid_high <= prev_low * 1.003:
-                continue
-
-        price = float(closes[live_idx])
-        bar_diff = max(1, curr_idx - prev_idx)
-        return {
-            "timeframe": "60",
-            "price": f"{price:.8f}".rstrip("0").rstrip("."),
-            "rsi_now": f"{live_rsi_1h:.1f}",
-            "live_rsi_1h_val": live_rsi_1h,
-            "rsi_prev": f"{prev_rsi:.1f}",
-            "low_now": f"{curr_low:.8f}".rstrip("0").rstrip("."),
-            "low_prev": f"{prev_low:.8f}".rstrip("0").rstrip("."),
-            "candles": bar_diff,
-        }
+        # --- CASE B: HIDDEN BULLISH (Uptrend Continuation above EMA 200) ---
+        if is_uptrend and (32.0 <= curr_rsi <= 52.0):
+            price_higher_pct = (curr_low - prev_low) / prev_low
+            rsi_drop = prev_rsi - curr_rsi
+            if price_higher_pct >= 0.0025 and rsi_drop >= 3.0:
+                return {
+                    "type": "HIDDEN_BULLISH",
+                    "prev_low": prev_low,
+                    "curr_low": curr_low,
+                    "prev_rsi": round(prev_rsi, 2),
+                    "curr_rsi": round(curr_rsi, 2),
+                    "live_rsi": round(live_rsi, 2),
+                    "rsi_30m": round(rsi_30m, 2),
+                    "bars_apart": int(curr_idx - i),
+                }
 
     return None
-
-
-def _scan_one_symbol(symbol: str, base_url: str, session: requests.Session) -> Optional[Dict[str, Any]]:
-    if _stop_event.is_set() or not symbol.endswith("USDT"):
-        return None
-    try:
-        df_1h = fetch_klines(session, symbol, "1h", base_url, limit=100)
-        base_sig = _find_1h_divergence(df_1h)
-        if not base_sig:
-            return None
-
-        df_30m = fetch_klines(session, symbol, "30m", base_url, limit=50)
-        if df_30m.empty or len(df_30m) < 20:
-            return None
-
-        rsi_30m_val = float(calculate_rsi(df_30m["close"], 14).iloc[-1])
-        if np.isnan(rsi_30m_val) or not (rsi_30m_val > base_sig["live_rsi_1h_val"]):
-            return None
-
-        now_dt = datetime.now(timezone.utc)
-        base_sig.pop("live_rsi_1h_val", None)
-        base_sig["rsi_30m"] = f"{rsi_30m_val:.1f}"
-        base_sig["symbol"] = symbol
-        base_sig["market"] = MARKET_TYPE
-        base_sig["detected_at"] = format_pkt_time(now_dt)
-        base_sig["created_ts"] = now_dt.timestamp()
-        return base_sig
-    except Exception:
-        return None
