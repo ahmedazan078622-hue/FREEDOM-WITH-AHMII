@@ -16,7 +16,7 @@ MARKET_TYPE = os.getenv("MARKET_TYPE", "SPOT").upper()
 BASE_URL = (
     "https://fapi.binance.com"
     if MARKET_TYPE == "FUTURES"
-    else "https://api.binance.com"
+    else "https://data-api.binance.vision"
 )
 SCAN_INTERVAL_SEC = int(os.getenv("SCAN_INTERVAL_SEC", "120"))
 MAX_SYMBOLS = int(os.getenv("MAX_SYMBOLS", "120"))
@@ -31,10 +31,13 @@ app.add_middleware(
 )
 
 _stop_event = threading.Event()
+_scanner_thread: Optional[threading.Thread] = None
+_control_lock = threading.Lock()
 _signals_lock = threading.Lock()
 _active_signals: List[Dict[str, Any]] = []
 _scan_status: Dict[str, Any] = {
-    "last_scan_pkt": "Starting...",
+    "is_running": False,
+    "last_scan_pkt": "Stopped (Click 'Start Scan')",
     "scanned_pairs": 0,
     "total_signals": 0,
     "market": MARKET_TYPE,
@@ -92,7 +95,10 @@ def get_top_usdt_symbols(session: requests.Session, base_url: str) -> List[str]:
     tickers = resp.json()
 
     valid = []
-    excluded_substrings = ("UPUSDT", "DOWNUSDT", "BULLUSDT", "BEARUSDT", "USDCUSDT", "FDUSDUSDT", "TUSDUSDT", "USDPUSDT")
+    excluded_substrings = (
+        "UPUSDT", "DOWNUSDT", "BULLUSDT", "BEARUSDT",
+        "USDCUSDT", "FDUSDUSDT", "TUSDUSDT", "USDPUSDT",
+    )
     for t in tickers:
         sym = t.get("symbol", "")
         if not sym.endswith("USDT"):
@@ -103,7 +109,7 @@ def get_top_usdt_symbols(session: requests.Session, base_url: str) -> List[str]:
             q_vol = float(t.get("quoteVolume", 0.0))
         except (ValueError, TypeError):
             q_vol = 0.0
-        if q_vol > 5_000_000:  # Kam az kam $5M 24h volume taake dead coins na aayein
+        if q_vol > 5_000_000:
             valid.append((sym, q_vol))
 
     valid.sort(key=lambda x: x[1], reverse=True)
@@ -118,7 +124,6 @@ def _find_1h_divergence(
     rsi_min: float = 22.0,
     rsi_max: float = 40.0,
 ) -> Optional[Dict[str, Any]]:
-    # 1. Data validation (EMA 200 ke liye 210+ candles zaroori hain)
     if df_1h is None or df_1h.empty or len(df_1h) < 210:
         return None
     if df_30m is None or df_30m.empty or len(df_30m) < 20:
@@ -145,15 +150,15 @@ def _find_1h_divergence(
     if np.isnan(live_rsi_1h) or np.isnan(closed_rsi_1h) or np.isnan(rsi_30m_val):
         return None
 
-    # 2. STRICT RULE: 30m RSI har haal mein 1H RSI se zyada hona chahiye
+    # STRICT RULE: 30m RSI har haal mein 1H RSI se zyada hona chahiye
     if rsi_30m_val <= live_rsi_1h:
         return None
 
-    # 3. 1H RSI bounce confirmation
+    # 1H RSI bounce confirmation
     if (live_rsi_1h - closed_rsi_1h) < 1.5:
         return None
 
-    # 4. Bullish Candle Confirmation (Green candle ya strong lower-wick rejection)
+    # Bullish Candle Confirmation (Green candle ya strong lower-wick rejection)
     c_open = opens[prev_closed_idx]
     c_close = closes[prev_closed_idx]
     c_low = lows[prev_closed_idx]
@@ -166,7 +171,7 @@ def _find_1h_divergence(
     if not (is_green_candle or is_pinbar_rejection):
         return None
 
-    # 5. Volume filter (dead volume ignore)
+    # Volume filter
     if "volume" in df_1h.columns:
         vols = df_1h["volume"].to_numpy(dtype=float)
         avg_vol = float(np.mean(vols[-22:-2]))
@@ -182,7 +187,6 @@ def _find_1h_divergence(
     is_uptrend = closes[prev_closed_idx] > ema200[prev_closed_idx]
     price = float(closes[live_idx])
 
-    # 6. Strong Pivot Lows dhoondhein (left 2 & right 2 candles check)
     start_idx = max(2, curr_idx - max_bars)
     end_idx = curr_idx - min_bars
 
@@ -201,14 +205,13 @@ def _find_1h_divergence(
         prev_low = float(lows[prev_idx])
         prev_rsi = float(rsis[prev_idx])
 
-        # Beech ki kisi candle ne current low ke neeche close na kiya ho
         between_closes = closes[prev_idx + 1 : curr_idx]
         if len(between_closes) > 0 and np.min(between_closes) < curr_low:
             continue
 
         bar_diff = max(1, curr_idx - prev_idx)
 
-        # --- CASE A: REGULAR BULLISH (Oversold Reversal) ---
+        # CASE A: REGULAR BULLISH (Oversold Reversal)
         if rsi_min <= curr_rsi <= rsi_max:
             price_drop_pct = (prev_low - curr_low) / prev_low
             rsi_gain = curr_rsi - prev_rsi
@@ -225,7 +228,7 @@ def _find_1h_divergence(
                     "candles": bar_diff,
                 }
 
-        # --- CASE B: HIDDEN BULLISH (Uptrend Continuation above EMA 200) ---
+        # CASE B: HIDDEN BULLISH (Uptrend Continuation above EMA 200)
         if is_uptrend and (32.0 <= curr_rsi <= 52.0):
             price_higher_pct = (curr_low - prev_low) / prev_low
             rsi_drop = prev_rsi - curr_rsi
@@ -271,24 +274,32 @@ def _scanner_loop() -> None:
 
     while not _stop_event.is_set():
         try:
+            with _signals_lock:
+                _scan_status["last_scan_pkt"] = "Scanning markets now..."
+
             symbols = get_top_usdt_symbols(session, BASE_URL)
             found: List[Dict[str, Any]] = []
 
-            for sym in symbols:
+            for idx, sym in enumerate(symbols, start=1):
                 if _stop_event.is_set():
                     break
                 res = _scan_one_symbol(sym, BASE_URL, session)
                 if res:
                     found.append(res)
-                time.sleep(0.12)  # Binance rate-limit protection
+                if idx % 10 == 0 or idx == len(symbols):
+                    with _signals_lock:
+                        _scan_status["scanned_pairs"] = idx
+                        _scan_status["total_signals"] = len(found)
+                time.sleep(0.10)
 
-            now_pkt = format_pkt_time(datetime.now(timezone.utc))
-            with _signals_lock:
-                _active_signals.clear()
-                _active_signals.extend(found)
-                _scan_status["last_scan_pkt"] = now_pkt
-                _scan_status["scanned_pairs"] = len(symbols)
-                _scan_status["total_signals"] = len(found)
+            if not _stop_event.is_set():
+                now_pkt = format_pkt_time(datetime.now(timezone.utc))
+                with _signals_lock:
+                    _active_signals.clear()
+                    _active_signals.extend(found)
+                    _scan_status["last_scan_pkt"] = now_pkt
+                    _scan_status["scanned_pairs"] = len(symbols)
+                    _scan_status["total_signals"] = len(found)
 
         except Exception as exc:
             with _signals_lock:
@@ -296,16 +307,39 @@ def _scanner_loop() -> None:
 
         _stop_event.wait(SCAN_INTERVAL_SEC)
 
-
-@app.on_event("startup")
-def on_startup() -> None:
-    t = threading.Thread(target=_scanner_loop, daemon=True)
-    t.start()
+    with _signals_lock:
+        _scan_status["is_running"] = False
+        _scan_status["last_scan_pkt"] = "Stopped"
 
 
 @app.on_event("shutdown")
 def on_shutdown() -> None:
     _stop_event.set()
+
+
+@app.post("/api/scan/start")
+def start_scan() -> JSONResponse:
+    global _scanner_thread
+    with _control_lock:
+        if _scanner_thread is not None and _scanner_thread.is_alive():
+            return JSONResponse({"ok": True, "message": "Scanner already running"})
+        _stop_event.clear()
+        with _signals_lock:
+            _scan_status["is_running"] = True
+            _scan_status["last_scan_pkt"] = "Starting scan..."
+        _scanner_thread = threading.Thread(target=_scanner_loop, daemon=True)
+        _scanner_thread.start()
+    return JSONResponse({"ok": True, "message": "Scanner started"})
+
+
+@app.post("/api/scan/stop")
+def stop_scan() -> JSONResponse:
+    with _control_lock:
+        _stop_event.set()
+        with _signals_lock:
+            _scan_status["is_running"] = False
+            _scan_status["last_scan_pkt"] = "Stopping..."
+    return JSONResponse({"ok": True, "message": "Scanner stopped"})
 
 
 @app.get("/health")
@@ -334,10 +368,18 @@ def dashboard() -> str:
   <title>Freedom With Ahmii — Live Bullish Divergence Scanner</title>
   <style>
     body { font-family: system-ui, -apple-system, sans-serif; background: #0b0f19; color: #e5e7eb; margin: 0; padding: 20px; }
-    .wrap { max-width: 1050px; margin: 0 auto; }
-    .header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 20px; }
-    h1 { font-size: 1.4rem; margin: 0; color: #38bdf8; }
-    .meta { font-size: 0.85rem; color: #9ca3af; background: #111827; padding: 8px 14px; border-radius: 8px; border: 1px solid #1f2937; }
+    .wrap { max-width: 1080px; margin: 0 auto; }
+    .header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 16px; }
+    h1 { font-size: 1.35rem; margin: 0; color: #38bdf8; }
+    .controls { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+    button { border: none; padding: 10px 18px; border-radius: 8px; font-weight: 700; cursor: pointer; font-size: 0.9rem; transition: 0.2s; }
+    .btn-start { background: #10b981; color: #052e16; }
+    .btn-start:hover { background: #34d399; }
+    .btn-start:disabled { background: #064e3b; color: #6ee7b7; opacity: 0.6; cursor: not-allowed; }
+    .btn-stop { background: #ef4444; color: #fff; }
+    .btn-stop:hover { background: #f87171; }
+    .btn-stop:disabled { background: #7f1d1d; opacity: 0.5; cursor: not-allowed; }
+    .meta { font-size: 0.85rem; color: #9ca3af; background: #111827; padding: 10px 14px; border-radius: 8px; border: 1px solid #1f2937; margin-bottom: 16px; }
     table { width: 100%; border-collapse: collapse; background: #111827; border-radius: 10px; overflow: hidden; }
     th, td { padding: 12px 14px; text-align: left; border-bottom: 1px solid #1f2937; font-size: 0.9rem; }
     th { background: #1f2937; color: #93c5fd; font-weight: 600; }
@@ -351,8 +393,12 @@ def dashboard() -> str:
   <div class="wrap">
     <div class="header">
       <h1>1H Bullish Divergence Scanner (30m RSI &gt; 1H RSI)</h1>
-      <div class="meta" id="status">Loading scanner status...</div>
+      <div class="controls">
+        <button id="btnStart" class="btn-start" onclick="controlScan('start')">Start Scan</button>
+        <button id="btnStop" class="btn-stop" onclick="controlScan('stop')" disabled>Stop Scan</button>
+      </div>
     </div>
+    <div class="meta" id="status">Loading scanner status...</div>
     <table>
       <thead>
         <tr>
@@ -366,21 +412,40 @@ def dashboard() -> str:
         </tr>
       </thead>
       <tbody id="rows">
-        <tr><td colspan="7" class="empty">Scanning Binance markets for high-accuracy setups...</td></tr>
+        <tr><td colspan="7" class="empty">Click "Start Scan" button above to begin scanning.</td></tr>
       </tbody>
     </table>
   </div>
   <script>
+    async function controlScan(action) {
+      document.getElementById('btnStart').disabled = true;
+      document.getElementById('btnStop').disabled = true;
+      try {
+        await fetch('/api/scan/' + action, { method: 'POST' });
+        await loadSignals();
+      } catch (e) {
+        alert('Action failed: ' + e);
+      }
+    }
+
     async function loadSignals() {
       try {
         const res = await fetch('/api/signals');
         const data = await res.json();
         const st = data.status || {};
+        const running = Boolean(st.is_running);
+
+        document.getElementById('btnStart').disabled = running;
+        document.getElementById('btnStop').disabled = !running;
+
         document.getElementById('status').textContent =
-          `Market: ${st.market || 'SPOT'} | Pairs: ${st.scanned_pairs || 0} | Signals: ${st.total_signals || 0} | Updated: ${st.last_scan_pkt || ''}`;
+          `Status: ${running ? 'RUNNING' : 'STOPPED'} | Market: ${st.market || 'SPOT'} | Pairs: ${st.scanned_pairs || 0} | Signals: ${st.total_signals || 0} | Info: ${st.last_scan_pkt || ''}`;
+
         const rows = document.getElementById('rows');
         if (!data.signals || data.signals.length === 0) {
-          rows.innerHTML = '<tr><td colspan="7" class="empty">Abhi koi high-accuracy divergence setup nahi mila. Auto-refreshing...</td></tr>';
+          rows.innerHTML = running
+            ? '<tr><td colspan="7" class="empty">Scanning markets for high-accuracy setups... (Auto-refreshing every 5s)</td></tr>'
+            : '<tr><td colspan="7" class="empty">Scanner stopped. Click "Start Scan" to start scanning.</td></tr>';
           return;
         }
         rows.innerHTML = data.signals.map(s => {
@@ -400,7 +465,7 @@ def dashboard() -> str:
       }
     }
     loadSignals();
-    setInterval(loadSignals, 15000);
+    setInterval(loadSignals, 5000);
   </script>
 </body>
 </html>"""
