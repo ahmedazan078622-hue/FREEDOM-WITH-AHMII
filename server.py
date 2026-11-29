@@ -1,3 +1,115 @@
+import os
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional
+
+import numpy as np
+import pandas as pd
+import requests
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse, JSONResponse
+
+# ==================== CONFIGURATION ====================
+MARKET_TYPE = os.getenv("MARKET_TYPE", "SPOT").upper()
+BASE_URL = (
+    "https://fapi.binance.com"
+    if MARKET_TYPE == "FUTURES"
+    else "https://api.binance.com"
+)
+SCAN_INTERVAL_SEC = int(os.getenv("SCAN_INTERVAL_SEC", "120"))
+MAX_SYMBOLS = int(os.getenv("MAX_SYMBOLS", "120"))
+PKT_TZ = timezone(timedelta(hours=5))
+
+app = FastAPI(title="Freedom With Ahmii - Live Divergence Scanner")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+_stop_event = threading.Event()
+_signals_lock = threading.Lock()
+_active_signals: List[Dict[str, Any]] = []
+_scan_status: Dict[str, Any] = {
+    "last_scan_pkt": "Starting...",
+    "scanned_pairs": 0,
+    "total_signals": 0,
+    "market": MARKET_TYPE,
+}
+
+
+def format_pkt_time(dt: datetime) -> str:
+    return dt.astimezone(PKT_TZ).strftime("%Y-%m-%d %I:%M:%S %p PKT")
+
+
+def calculate_rsi(series: pd.Series, period: int = 14) -> pd.Series:
+    delta = series.diff()
+    gain = delta.clip(lower=0.0)
+    loss = -delta.clip(upper=0.0)
+    avg_gain = gain.ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
+    avg_loss = loss.ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
+    rs = avg_gain / avg_loss.replace(0, np.nan)
+    rsi = 100.0 - (100.0 / (1.0 + rs))
+    return rsi.fillna(50.0)
+
+
+def fetch_klines(
+    session: requests.Session,
+    symbol: str,
+    interval: str,
+    base_url: str,
+    limit: int = 250,
+) -> pd.DataFrame:
+    endpoint = "/fapi/v1/klines" if "fapi." in base_url else "/api/v3/klines"
+    url = f"{base_url}{endpoint}"
+    resp = session.get(
+        url,
+        params={"symbol": symbol, "interval": interval, "limit": limit},
+        timeout=10,
+    )
+    resp.raise_for_status()
+    raw = resp.json()
+    if not raw:
+        return pd.DataFrame()
+
+    cols = [
+        "open_time", "open", "high", "low", "close", "volume",
+        "close_time", "quote_vol", "trades", "taker_base", "taker_quote", "ignore"
+    ]
+    df = pd.DataFrame(raw, columns=cols)
+    for col in ["open", "high", "low", "close", "volume"]:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    return df
+
+
+def get_top_usdt_symbols(session: requests.Session, base_url: str) -> List[str]:
+    endpoint = "/fapi/v1/ticker/24hr" if "fapi." in base_url else "/api/v3/ticker/24hr"
+    resp = session.get(f"{base_url}{endpoint}", timeout=15)
+    resp.raise_for_status()
+    tickers = resp.json()
+
+    valid = []
+    excluded_substrings = ("UPUSDT", "DOWNUSDT", "BULLUSDT", "BEARUSDT", "USDCUSDT", "FDUSDUSDT", "TUSDUSDT", "USDPUSDT")
+    for t in tickers:
+        sym = t.get("symbol", "")
+        if not sym.endswith("USDT"):
+            continue
+        if any(bad in sym for bad in excluded_substrings):
+            continue
+        try:
+            q_vol = float(t.get("quoteVolume", 0.0))
+        except (ValueError, TypeError):
+            q_vol = 0.0
+        if q_vol > 5_000_000:  # Kam az kam $5M 24h volume taake dead coins na aayein
+            valid.append((sym, q_vol))
+
+    valid.sort(key=lambda x: x[1], reverse=True)
+    return [s[0] for s in valid[:MAX_SYMBOLS]]
+
+
 def _find_1h_divergence(
     df_1h: pd.DataFrame,
     df_30m: pd.DataFrame,
@@ -6,7 +118,7 @@ def _find_1h_divergence(
     rsi_min: float = 22.0,
     rsi_max: float = 40.0,
 ) -> Optional[Dict[str, Any]]:
-    # 1. Data validation: 1H aur 30m dono zaroori hain
+    # 1. Data validation (EMA 200 ke liye 210+ candles zaroori hain)
     if df_1h is None or df_1h.empty or len(df_1h) < 210:
         return None
     if df_30m is None or df_30m.empty or len(df_30m) < 20:
@@ -26,19 +138,19 @@ def _find_1h_divergence(
     live_idx = len(df_1h) - 1
     prev_closed_idx = len(df_1h) - 2
 
-    live_rsi = float(rsis[live_idx])
-    closed_rsi = float(rsis[prev_closed_idx])
-    rsi_30m = float(rsi_30m_s.iloc[-1])
+    live_rsi_1h = float(rsis[live_idx])
+    closed_rsi_1h = float(rsis[prev_closed_idx])
+    rsi_30m_val = float(rsi_30m_s.iloc[-1])
 
-    if np.isnan(live_rsi) or np.isnan(closed_rsi) or np.isnan(rsi_30m):
+    if np.isnan(live_rsi_1h) or np.isnan(closed_rsi_1h) or np.isnan(rsi_30m_val):
         return None
 
-    # 2. STRICT RULE: 30m RSI har haal mein 1H RSI se zyada hona chahiye (warna no signal)
-    if rsi_30m <= live_rsi:
+    # 2. STRICT RULE: 30m RSI har haal mein 1H RSI se zyada hona chahiye
+    if rsi_30m_val <= live_rsi_1h:
         return None
 
-    # 3. 1H RSI bounce confirmation (kam az kam 1.5 point upar mud raha ho)
-    if (live_rsi - closed_rsi) < 1.5:
+    # 3. 1H RSI bounce confirmation
+    if (live_rsi_1h - closed_rsi_1h) < 1.5:
         return None
 
     # 4. Bullish Candle Confirmation (Green candle ya strong lower-wick rejection)
@@ -54,14 +166,13 @@ def _find_1h_divergence(
     if not (is_green_candle or is_pinbar_rejection):
         return None
 
-    # 5. Volume check (agar volume column mojood ho to dead volume ignore karein)
+    # 5. Volume filter (dead volume ignore)
     if "volume" in df_1h.columns:
         vols = df_1h["volume"].to_numpy(dtype=float)
         avg_vol = float(np.mean(vols[-22:-2]))
         if avg_vol > 0 and vols[prev_closed_idx] < (avg_vol * 0.7):
             return None
 
-    # Current swing low
     curr_idx = live_idx if lows[live_idx] < lows[prev_closed_idx] else prev_closed_idx
     curr_low = float(lows[curr_idx])
     curr_rsi = float(rsis[curr_idx])
@@ -69,31 +180,33 @@ def _find_1h_divergence(
         return None
 
     is_uptrend = closes[prev_closed_idx] > ema200[prev_closed_idx]
+    price = float(closes[live_idx])
 
-    # 6. Pichle strong pivot lows dhoondhein (left 2 & right 2 candles check)
+    # 6. Strong Pivot Lows dhoondhein (left 2 & right 2 candles check)
     start_idx = max(2, curr_idx - max_bars)
     end_idx = curr_idx - min_bars
 
-    for i in range(end_idx, start_idx - 1, -1):
-        if np.isnan(rsis[i]):
+    for prev_idx in range(end_idx, start_idx - 1, -1):
+        if np.isnan(rsis[prev_idx]):
             continue
 
-        # Strong Swing Low check
         if not (
-            lows[i] <= lows[i - 1]
-            and lows[i] <= lows[i - 2]
-            and lows[i] < lows[i + 1]
-            and lows[i] < lows[i + 2]
+            lows[prev_idx] <= lows[prev_idx - 1]
+            and lows[prev_idx] <= lows[prev_idx - 2]
+            and lows[prev_idx] < lows[prev_idx + 1]
+            and lows[prev_idx] < lows[prev_idx + 2]
         ):
             continue
 
-        prev_low = float(lows[i])
-        prev_rsi = float(rsis[i])
+        prev_low = float(lows[prev_idx])
+        prev_rsi = float(rsis[prev_idx])
 
-        # Clean structure check: beech ki kisi candle ne current low ke neeche close na kiya ho
-        between_closes = closes[i + 1 : curr_idx]
+        # Beech ki kisi candle ne current low ke neeche close na kiya ho
+        between_closes = closes[prev_idx + 1 : curr_idx]
         if len(between_closes) > 0 and np.min(between_closes) < curr_low:
             continue
+
+        bar_diff = max(1, curr_idx - prev_idx)
 
         # --- CASE A: REGULAR BULLISH (Oversold Reversal) ---
         if rsi_min <= curr_rsi <= rsi_max:
@@ -102,13 +215,14 @@ def _find_1h_divergence(
             if price_drop_pct >= 0.0025 and rsi_gain >= 3.0:
                 return {
                     "type": "REGULAR_BULLISH",
-                    "prev_low": prev_low,
-                    "curr_low": curr_low,
-                    "prev_rsi": round(prev_rsi, 2),
-                    "curr_rsi": round(curr_rsi, 2),
-                    "live_rsi": round(live_rsi, 2),
-                    "rsi_30m": round(rsi_30m, 2),
-                    "bars_apart": int(curr_idx - i),
+                    "timeframe": "60",
+                    "price": f"{price:.8f}".rstrip("0").rstrip("."),
+                    "rsi_now": f"{live_rsi_1h:.1f}",
+                    "rsi_prev": f"{prev_rsi:.1f}",
+                    "rsi_30m": f"{rsi_30m_val:.1f}",
+                    "low_now": f"{curr_low:.8f}".rstrip("0").rstrip("."),
+                    "low_prev": f"{prev_low:.8f}".rstrip("0").rstrip("."),
+                    "candles": bar_diff,
                 }
 
         # --- CASE B: HIDDEN BULLISH (Uptrend Continuation above EMA 200) ---
@@ -118,13 +232,182 @@ def _find_1h_divergence(
             if price_higher_pct >= 0.0025 and rsi_drop >= 3.0:
                 return {
                     "type": "HIDDEN_BULLISH",
-                    "prev_low": prev_low,
-                    "curr_low": curr_low,
-                    "prev_rsi": round(prev_rsi, 2),
-                    "curr_rsi": round(curr_rsi, 2),
-                    "live_rsi": round(live_rsi, 2),
-                    "rsi_30m": round(rsi_30m, 2),
-                    "bars_apart": int(curr_idx - i),
+                    "timeframe": "60",
+                    "price": f"{price:.8f}".rstrip("0").rstrip("."),
+                    "rsi_now": f"{live_rsi_1h:.1f}",
+                    "rsi_prev": f"{prev_rsi:.1f}",
+                    "rsi_30m": f"{rsi_30m_val:.1f}",
+                    "low_now": f"{curr_low:.8f}".rstrip("0").rstrip("."),
+                    "low_prev": f"{prev_low:.8f}".rstrip("0").rstrip("."),
+                    "candles": bar_diff,
                 }
 
     return None
+
+
+def _scan_one_symbol(symbol: str, base_url: str, session: requests.Session) -> Optional[Dict[str, Any]]:
+    if _stop_event.is_set() or not symbol.endswith("USDT"):
+        return None
+    try:
+        df_1h = fetch_klines(session, symbol, "1h", base_url, limit=250)
+        df_30m = fetch_klines(session, symbol, "30m", base_url, limit=50)
+        sig = _find_1h_divergence(df_1h, df_30m)
+        if not sig:
+            return None
+
+        now_dt = datetime.now(timezone.utc)
+        sig["symbol"] = symbol
+        sig["market"] = MARKET_TYPE
+        sig["detected_at"] = format_pkt_time(now_dt)
+        sig["created_ts"] = now_dt.timestamp()
+        return sig
+    except Exception:
+        return None
+
+
+def _scanner_loop() -> None:
+    session = requests.Session()
+    session.headers.update({"User-Agent": "FreedomWithAhmiiScanner/1.0"})
+
+    while not _stop_event.is_set():
+        try:
+            symbols = get_top_usdt_symbols(session, BASE_URL)
+            found: List[Dict[str, Any]] = []
+
+            for sym in symbols:
+                if _stop_event.is_set():
+                    break
+                res = _scan_one_symbol(sym, BASE_URL, session)
+                if res:
+                    found.append(res)
+                time.sleep(0.12)  # Binance rate-limit protection
+
+            now_pkt = format_pkt_time(datetime.now(timezone.utc))
+            with _signals_lock:
+                _active_signals.clear()
+                _active_signals.extend(found)
+                _scan_status["last_scan_pkt"] = now_pkt
+                _scan_status["scanned_pairs"] = len(symbols)
+                _scan_status["total_signals"] = len(found)
+
+        except Exception as exc:
+            with _signals_lock:
+                _scan_status["last_scan_pkt"] = f"Error: {exc}"
+
+        _stop_event.wait(SCAN_INTERVAL_SEC)
+
+
+@app.on_event("startup")
+def on_startup() -> None:
+    t = threading.Thread(target=_scanner_loop, daemon=True)
+    t.start()
+
+
+@app.on_event("shutdown")
+def on_shutdown() -> None:
+    _stop_event.set()
+
+
+@app.get("/health")
+def health() -> Dict[str, Any]:
+    return {"ok": True, "status": _scan_status}
+
+
+@app.get("/api/signals")
+def api_signals() -> JSONResponse:
+    with _signals_lock:
+        return JSONResponse(
+            content={
+                "status": _scan_status,
+                "signals": list(_active_signals),
+            }
+        )
+
+
+@app.get("/", response_class=HTMLResponse)
+def dashboard() -> str:
+    return """<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Freedom With Ahmii — Live Bullish Divergence Scanner</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; background: #0b0f19; color: #e5e7eb; margin: 0; padding: 20px; }
+    .wrap { max-width: 1050px; margin: 0 auto; }
+    .header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 20px; }
+    h1 { font-size: 1.4rem; margin: 0; color: #38bdf8; }
+    .meta { font-size: 0.85rem; color: #9ca3af; background: #111827; padding: 8px 14px; border-radius: 8px; border: 1px solid #1f2937; }
+    table { width: 100%; border-collapse: collapse; background: #111827; border-radius: 10px; overflow: hidden; }
+    th, td { padding: 12px 14px; text-align: left; border-bottom: 1px solid #1f2937; font-size: 0.9rem; }
+    th { background: #1f2937; color: #93c5fd; font-weight: 600; }
+    .badge { padding: 4px 8px; border-radius: 6px; font-size: 0.78rem; font-weight: 700; }
+    .reg { background: #064e3b; color: #6ee7b7; }
+    .hid { background: #1e3a8a; color: #93c5fd; }
+    .empty { text-align: center; padding: 36px; color: #9ca3af; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="header">
+      <h1>1H Bullish Divergence Scanner (30m RSI &gt; 1H RSI)</h1>
+      <div class="meta" id="status">Loading scanner status...</div>
+    </div>
+    <table>
+      <thead>
+        <tr>
+          <th>Symbol</th>
+          <th>Type</th>
+          <th>Price</th>
+          <th>1H RSI (Prev &rarr; Now)</th>
+          <th>30m RSI</th>
+          <th>Lows (Prev &rarr; Now)</th>
+          <th>Detected (PKT)</th>
+        </tr>
+      </thead>
+      <tbody id="rows">
+        <tr><td colspan="7" class="empty">Scanning Binance markets for high-accuracy setups...</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <script>
+    async function loadSignals() {
+      try {
+        const res = await fetch('/api/signals');
+        const data = await res.json();
+        const st = data.status || {};
+        document.getElementById('status').textContent =
+          `Market: ${st.market || 'SPOT'} | Pairs: ${st.scanned_pairs || 0} | Signals: ${st.total_signals || 0} | Updated: ${st.last_scan_pkt || ''}`;
+        const rows = document.getElementById('rows');
+        if (!data.signals || data.signals.length === 0) {
+          rows.innerHTML = '<tr><td colspan="7" class="empty">Abhi koi high-accuracy divergence setup nahi mila. Auto-refreshing...</td></tr>';
+          return;
+        }
+        rows.innerHTML = data.signals.map(s => {
+          const cls = s.type === 'HIDDEN_BULLISH' ? 'hid' : 'reg';
+          return `<tr>
+            <td><strong>${s.symbol}</strong></td>
+            <td><span class="badge ${cls}">${s.type}</span></td>
+            <td>$${s.price}</td>
+            <td>${s.rsi_prev} &rarr; <strong>${s.rsi_now}</strong></td>
+            <td><strong>${s.rsi_30m}</strong></td>
+            <td>${s.low_prev} &rarr; ${s.low_now}</td>
+            <td>${s.detected_at}</td>
+          </tr>`;
+        }).join('');
+      } catch (e) {
+        document.getElementById('status').textContent = 'Connection error, retrying...';
+      }
+    }
+    loadSignals();
+    setInterval(loadSignals, 15000);
+  </script>
+</body>
+</html>"""
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    port = int(os.getenv("PORT", "8000"))
+    uvicorn.run("server:app", host="0.0.0.0", port=port)
