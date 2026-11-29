@@ -64,6 +64,7 @@ SCAN_STATUS: Dict[str, Any] = {
 
 _lock = threading.Lock()
 _stop_event = threading.Event()
+_worker_started = False
 
 
 def is_authorized(request: Request) -> bool:
@@ -106,7 +107,7 @@ def fetch_json_with_fallback(
     path: str,
     params: Optional[Dict[str, Any]] = None,
     preferred_url: Optional[str] = None,
-    timeout: int = 6,
+    timeout: int = 5,
 ):
     urls = list(BINANCE_ENDPOINTS)
     if preferred_url and preferred_url in urls:
@@ -118,16 +119,13 @@ def fetch_json_with_fallback(
         try:
             resp = session.get(f"{base_url}{path}", params=params, timeout=timeout)
             if resp.status_code == 429:
-                raise RuntimeError("RATE_LIMIT_429")
-            if resp.status_code == 418:
-                last_error = RuntimeError("418_BLOCK")
+                time.sleep(2)
+                continue
+            if resp.status_code in (418, 451):
+                last_error = RuntimeError(f"HTTP_{resp.status_code}")
                 continue
             resp.raise_for_status()
             return resp.json(), base_url
-        except RuntimeError as r_err:
-            if str(r_err) == "RATE_LIMIT_429":
-                raise
-            last_error = r_err
         except Exception as exc:
             last_error = exc
 
@@ -135,7 +133,7 @@ def fetch_json_with_fallback(
 
 
 def get_spot_usdt_symbols(session: requests.Session) -> Tuple[List[str], str]:
-    info_data, working_url = fetch_json_with_fallback(session, "/api/v3/exchangeInfo", timeout=8)
+    info_data, working_url = fetch_json_with_fallback(session, "/api/v3/exchangeInfo", timeout=6)
     symbols_raw = info_data.get("symbols", [])
 
     base_pair_count: Dict[str, int] = {}
@@ -163,7 +161,7 @@ def get_spot_usdt_symbols(session: requests.Session) -> Tuple[List[str], str]:
 
     try:
         tickers, working_url = fetch_json_with_fallback(
-            session, "/api/v3/ticker/24hr", preferred_url=working_url, timeout=8
+            session, "/api/v3/ticker/24hr", preferred_url=working_url, timeout=6
         )
         vol_map: Dict[str, float] = {}
         for t in tickers:
@@ -171,7 +169,7 @@ def get_spot_usdt_symbols(session: requests.Session) -> Tuple[List[str], str]:
             if sym in valid_spot:
                 try:
                     vol_map[sym] = float(t.get("quoteVolume", 0.0))
-                except ValueError:
+                except (ValueError, TypeError):
                     vol_map[sym] = 0.0
         return sorted(valid_spot, key=lambda x: vol_map.get(x, 0.0), reverse=True), working_url
     except Exception:
@@ -183,16 +181,16 @@ def fetch_klines(
     symbol: str,
     interval: str,
     base_url: str,
-    limit: int = 120,
+    limit: int = 100,
 ) -> pd.DataFrame:
     raw, _ = fetch_json_with_fallback(
         session,
         "/api/v3/klines",
         params={"symbol": symbol, "interval": interval, "limit": limit},
         preferred_url=base_url,
-        timeout=6,
+        timeout=5,
     )
-    if not raw:
+    if not raw or not isinstance(raw, list):
         return pd.DataFrame()
     cols = [
         "open_time", "open", "high", "low", "close", "volume",
@@ -200,27 +198,23 @@ def fetch_klines(
         "taker_buy_base", "taker_buy_quote", "ignore",
     ]
     df = pd.DataFrame(raw, columns=cols)
-    df["open_time"] = pd.to_datetime(df["open_time"], unit="ms", utc=True)
-    df.set_index("open_time", inplace=True)
     for col in ["open", "high", "low", "close", "volume"]:
-        df[col] = df[col].astype(float)
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    df = df.dropna(subset=["open", "high", "low", "close"])
     return df[["open", "high", "low", "close", "volume"]]
 
 
-def check_bullish_divergence_30m_gt_1h(
+def _find_1h_divergence(
     df_1h: pd.DataFrame,
-    df_30m: pd.DataFrame,
     min_bars: int = 5,
     max_bars: int = 60,
     rsi_min: float = 25.0,
     rsi_max: float = 40.0,
 ) -> Optional[Dict[str, Any]]:
-    if df_1h.empty or len(df_1h) < max_bars + 20 or df_30m.empty or len(df_30m) < 25:
+    if df_1h.empty or len(df_1h) < max_bars + 20:
         return None
 
     rsi_1h_s = calculate_rsi(df_1h["close"], 14)
-    rsi_30m_s = calculate_rsi(df_30m["close"], 14)
-
     lows = df_1h["low"].to_numpy(dtype=float)
     highs = df_1h["high"].to_numpy(dtype=float)
     closes = df_1h["close"].to_numpy(dtype=float)
@@ -229,13 +223,8 @@ def check_bullish_divergence_30m_gt_1h(
     curr_idx = len(df_1h) - 2
     curr_rsi = float(rsis[curr_idx])
     live_rsi_1h = float(rsis[-1])
-    rsi_30m = float(rsi_30m_s.iloc[-1])
 
-    if np.isnan(curr_rsi) or np.isnan(live_rsi_1h) or np.isnan(rsi_30m):
-        return None
-
-    # 30m RSI zaroor 1H RSI se zyada ho
-    if not (rsi_30m > live_rsi_1h):
+    if np.isnan(curr_rsi) or np.isnan(live_rsi_1h):
         return None
 
     if not (rsi_min <= live_rsi_1h <= rsi_max):
@@ -286,7 +275,7 @@ def check_bullish_divergence_30m_gt_1h(
             "timeframe": "60",
             "price": f"{price:.8f}".rstrip("0").rstrip("."),
             "rsi_now": f"{live_rsi_1h:.1f}",
-            "rsi_30m": f"{rsi_30m:.1f}",
+            "live_rsi_1h_val": live_rsi_1h,
             "rsi_prev": f"{prev_rsi:.1f}",
             "low_now": f"{curr_low:.8f}".rstrip("0").rstrip("."),
             "low_prev": f"{prev_low:.8f}".rstrip("0").rstrip("."),
@@ -300,22 +289,33 @@ def _scan_one_symbol(symbol: str, base_url: str, session: requests.Session) -> O
     if _stop_event.is_set() or not symbol.endswith("USDT"):
         return None
     try:
-        df_1h = fetch_klines(session, symbol, "1h", base_url, limit=120)
-        df_30m = fetch_klines(session, symbol, "30m", base_url, limit=60)
-        sig = check_bullish_divergence_30m_gt_1h(df_1h, df_30m)
-        if not sig:
+        df_1h = fetch_klines(session, symbol, "1h", base_url, limit=100)
+        base_sig = _find_1h_divergence(df_1h)
+        if not base_sig:
             return None
+
+        df_30m = fetch_klines(session, symbol, "30m", base_url, limit=50)
+        if df_30m.empty or len(df_30m) < 20:
+            return None
+
+        rsi_30m_val = float(calculate_rsi(df_30m["close"], 14).iloc[-1])
+        if np.isnan(rsi_30m_val) or not (rsi_30m_val > base_sig["live_rsi_1h_val"]):
+            return None
+
         now_dt = datetime.now(timezone.utc)
-        sig["symbol"] = symbol
-        sig["market"] = MARKET_TYPE
-        sig["detected_at"] = format_pkt_time(now_dt)
-        sig["created_ts"] = now_dt.timestamp()
-        return sig
+        base_sig.pop("live_rsi_1h_val", None)
+        base_sig["rsi_30m"] = f"{rsi_30m_val:.1f}"
+        base_sig["symbol"] = symbol
+        base_sig["market"] = MARKET_TYPE
+        base_sig["detected_at"] = format_pkt_time(now_dt)
+        base_sig["created_ts"] = now_dt.timestamp()
+        return base_sig
     except Exception:
         return None
 
 
 def _bg_loop() -> None:
+    time.sleep(4)
     session = requests.Session()
     cached_symbols: List[str] = []
     last_sym_fetch = 0.0
@@ -337,7 +337,7 @@ def _bg_loop() -> None:
                 SCAN_STATUS["working_url"] = working_url
                 SCAN_STATUS["owner"] = OWNER_LABEL
 
-            with ThreadPoolExecutor(max_workers=8) as pool:
+            with ThreadPoolExecutor(max_workers=4) as pool:
                 futures = [
                     pool.submit(_scan_one_symbol, sym, working_url, session)
                     for sym in cached_symbols
@@ -345,7 +345,11 @@ def _bg_loop() -> None:
                 for fut in as_completed(futures):
                     if _stop_event.is_set():
                         break
-                    sig = fut.result()
+                    sig = None
+                    try:
+                        sig = fut.result()
+                    except Exception:
+                        sig = None
                     now_ts = time.time()
                     with _lock:
                         prune_signals_locked(now_ts)
@@ -372,13 +376,24 @@ def _bg_loop() -> None:
 
     with _lock:
         SCAN_STATUS["running"] = False
-    session.close()
+    try:
+        session.close()
+    except Exception:
+        pass
+
+
+def ensure_worker_started() -> None:
+    global _worker_started
+    with _lock:
+        if not _worker_started:
+            _stop_event.clear()
+            threading.Thread(target=_bg_loop, daemon=True).start()
+            _worker_started = True
 
 
 @app.on_event("startup")
 def on_startup() -> None:
-    _stop_event.clear()
-    threading.Thread(target=_bg_loop, daemon=True).start()
+    ensure_worker_started()
 
 
 @app.on_event("shutdown")
@@ -388,7 +403,10 @@ def on_shutdown() -> None:
 
 @app.post("/api/login")
 async def login(request: Request):
-    body = await request.json()
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
     key_input = str(body.get("key", "")).strip()
     if not key_input or not hmac.compare_digest(key_input, ACCESS_KEY):
         return JSONResponse({"ok": False, "error": "Invalid Access Key"}, status_code=401)
@@ -414,6 +432,7 @@ def logout():
 
 @app.get("/api/signals")
 def get_signals(request: Request):
+    ensure_worker_started()
     if not is_authorized(request):
         return JSONResponse({"error": "Unauthorized"}, status_code=401)
     now_ts = time.time()
@@ -427,6 +446,7 @@ def get_signals(request: Request):
 
 @app.post("/api/clear")
 def clear_signals(request: Request):
+    ensure_worker_started()
     if not is_authorized(request):
         return JSONResponse({"error": "Unauthorized"}, status_code=401)
     with _lock:
