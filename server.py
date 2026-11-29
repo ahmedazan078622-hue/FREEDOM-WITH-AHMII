@@ -283,20 +283,23 @@ def check_v1_rule(df_1h: pd.DataFrame, df_1d: pd.DataFrame):
 
 
 def check_hb_rule(df_1h: pd.DataFrame, df_30m: pd.DataFrame):
-    if df_1h.empty or df_30m.empty or len(df_1h) < 30 or len(df_30m) < 30:
+    if df_1h.empty or df_30m.empty or len(df_1h) < 35 or len(df_30m) < 30:
         return None
-    rsi_1h = float(calculate_rsi(df_1h["close"], 14).iloc[-1])
-    rsi_30m = float(calculate_rsi(df_30m["close"], 14).iloc[-1])
-    if np.isnan(rsi_1h) or np.isnan(rsi_30m):
+    rsi_1h_s = calculate_rsi(df_1h["close"], 14)
+    rsi_30m_s = calculate_rsi(df_30m["close"], 14)
+    rsi_1h = float(rsi_1h_s.iloc[-1])
+    prev_rsi_1h = float(rsi_1h_s.iloc[-2])
+    rsi_30m = float(rsi_30m_s.iloc[-1])
+    if np.isnan(rsi_1h) or np.isnan(prev_rsi_1h) or np.isnan(rsi_30m):
         return None
-    if not (25.0 <= rsi_1h <= 40.0) or not (rsi_30m > rsi_1h):
+    if not (25.0 <= rsi_1h <= 40.0) or not (rsi_30m > rsi_1h) or not (rsi_1h > prev_rsi_1h):
         return None
     price = float(df_1h["close"].iloc[-1])
     return {
         "scanner": "HB",
         "timeframe": "30",
         "metric": f"1H {rsi_1h:.1f} | 30m {rsi_30m:.1f}",
-        "detail": "30m > 1H",
+        "detail": "30m > 1H · 1H Rising",
         "price": f"{price:.8f}".rstrip("0").rstrip("."),
     }
 
@@ -385,42 +388,94 @@ def _no_body_touch_between(
 
 
 def check_custom_hb(df_1h: pd.DataFrame, df_30m: pd.DataFrame):
-    if df_1h.empty or df_30m.empty or len(df_1h) < 40 or len(df_30m) < 25:
+    """
+    Clear Movement Bullish Divergence Scanner (4 se 60 candles):
+    - 1H RSI 25.0 se 40.0 ke darmiyan aur rise kar raha ho
+    - 30m RSI > 1H RSI ho
+    - Price Lower Low (-0.45%+) aur 1H RSI Higher Low (+1.8+ points)
+    - Darmiyan mein saaf swing bounce (+0.80%+) taake sideways flat noise na aaye
+    """
+    min_bars = 4
+    max_bars = 60
+    min_rsi_diff = 1.8
+    min_drop_pct = 0.45
+    min_bounce_pct = 0.80
+
+    if df_1h.empty or df_30m.empty or len(df_1h) < 80 or len(df_30m) < 30:
         return None
+
     rsi_1h_s = calculate_rsi(df_1h["close"], 14)
     rsi_30m_s = calculate_rsi(df_30m["close"], 14)
+
     rsi_1h = float(rsi_1h_s.iloc[-1])
+    prev_rsi_1h = float(rsi_1h_s.iloc[-2])
     rsi_30m = float(rsi_30m_s.iloc[-1])
-    if np.isnan(rsi_1h) or np.isnan(rsi_30m):
+
+    if np.isnan(rsi_1h) or np.isnan(prev_rsi_1h) or np.isnan(rsi_30m):
         return None
-    if not (25.0 <= rsi_1h <= 40.0) or not (rsi_30m > rsi_1h):
+    if not (25.0 <= rsi_1h <= 40.0):
+        return None
+    if not (rsi_30m > rsi_1h):
+        return None
+    if not (rsi_1h > prev_rsi_1h):
         return None
 
-    opens = df_1h["open"].to_numpy(dtype=float)
-    closes = df_1h["close"].to_numpy(dtype=float)
     lows = df_1h["low"].to_numpy(dtype=float)
+    highs = df_1h["high"].to_numpy(dtype=float)
+    closes = df_1h["close"].to_numpy(dtype=float)
     rsi_arr = rsi_1h_s.to_numpy(dtype=float)
 
-    curr_idx = len(df_1h) - 1
-    curr_low = lows[curr_idx]
-    curr_rsi = rsi_arr[curr_idx]
-    if np.isnan(curr_rsi):
-        return None
+    n = len(df_1h)
+    curr_idx = n - 1
+    curr_low = min(float(lows[-1]), float(lows[-2]))
 
-    for prev_idx in range(curr_idx - 4, max(1, curr_idx - 35), -1):
-        if lows[prev_idx] <= lows[prev_idx - 1] and lows[prev_idx] <= lows[prev_idx + 1]:
-            prev_low = lows[prev_idx]
-            prev_rsi = rsi_arr[prev_idx]
-            if not np.isnan(prev_rsi) and curr_low < prev_low and curr_rsi > prev_rsi:
-                if _no_body_touch_between(opens, closes, prev_idx, curr_idx, prev_low, curr_low):
-                    price = float(df_1h["close"].iloc[-1])
-                    return {
-                        "scanner": "CHB",
-                        "timeframe": "60",
-                        "price": f"{price:.8f}".rstrip("0").rstrip("."),
-                        "metric": f"1H RSI {rsi_1h:.1f} · 30m {rsi_30m:.1f}",
-                        "detail": f"4+ Candles ({curr_idx - prev_idx}c) · Low<PrevLow · RSI>PrevRSI · 30m>1H",
-                    }
+    for prev_idx in range(curr_idx - min_bars, max(2, curr_idx - max_bars), -1):
+        prev_rsi = float(rsi_arr[prev_idx])
+        if np.isnan(prev_rsi) or not (10.0 <= prev_rsi <= 38.0):
+            continue
+
+        is_trough = (
+            lows[prev_idx] <= float(np.min(lows[max(0, prev_idx - 2) : prev_idx]))
+            and lows[prev_idx] <= float(np.min(lows[prev_idx + 1 : min(n, prev_idx + 3)]))
+        )
+        if not is_trough:
+            continue
+
+        prev_low = float(lows[prev_idx])
+        if not (curr_low < prev_low and curr_low <= prev_low * (1.0 - min_drop_pct / 100.0)):
+            continue
+
+        rsi_diff = rsi_1h - prev_rsi
+        if rsi_diff < min_rsi_diff:
+            continue
+
+        mid_high = float(np.max(highs[prev_idx + 1 : curr_idx]))
+        if mid_high < prev_low * (1.0 + min_bounce_pct / 100.0):
+            continue
+
+        bar_diff = curr_idx - prev_idx
+        rsi_slope = rsi_diff / max(1, bar_diff)
+        trendline_broken = False
+        for j in range(1, bar_diff):
+            expected_rsi = prev_rsi + rsi_slope * j
+            if rsi_arr[prev_idx + j] < (expected_rsi - 0.8):
+                trendline_broken = True
+                break
+        if trendline_broken:
+            continue
+
+        price = float(closes[-1])
+        drop_pct = ((prev_low - curr_low) / prev_low) * 100.0
+        bounce_pct = ((mid_high - prev_low) / prev_low) * 100.0
+
+        return {
+            "scanner": "CHB",
+            "timeframe": "60",
+            "price": f"{price:.8f}".rstrip("0").rstrip("."),
+            "metric": f"1H RSI {rsi_1h:.1f} · 30m {rsi_30m:.1f}",
+            "detail": f"Clear Div ({bar_diff}c) · LL -{drop_pct:.1f}% · RSI +{rsi_diff:.1f} · Swing +{bounce_pct:.1f}% · 30m>1H",
+        }
+
     return None
 
 
