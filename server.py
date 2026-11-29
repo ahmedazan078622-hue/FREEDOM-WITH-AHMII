@@ -1,3 +1,6 @@
+import hashlib
+import hmac
+import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -7,7 +10,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 import numpy as np
 import pandas as pd
 import requests
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 
@@ -18,6 +21,15 @@ BINANCE_ENDPOINTS = [
 ]
 OWNER_LABEL = "03254112787"
 PKT_TZ = timezone(timedelta(hours=5))
+
+ACCESS_KEY = os.getenv("ACCESS_KEY", "ahmii2026")
+COOKIE_NAME = "ahmii_auth"
+AUTH_SECRET = hashlib.sha256(f"auth::{ACCESS_KEY}".encode("utf-8")).hexdigest()
+AUTH_TOKEN = hmac.new(
+    AUTH_SECRET.encode("utf-8"),
+    b"freedom-with-ahmii-session",
+    hashlib.sha256,
+).hexdigest()
 
 SIGNAL_TTL_SECONDS = 60 * 60
 ALERT_COOLDOWN_SECONDS = 900
@@ -52,6 +64,16 @@ SCAN_STATUS: Dict[str, Any] = {
 
 _lock = threading.Lock()
 _stop_event = threading.Event()
+
+
+def is_authorized(request: Request) -> bool:
+    cookie_val = request.cookies.get(COOKIE_NAME, "")
+    if cookie_val and hmac.compare_digest(cookie_val, AUTH_TOKEN):
+        return True
+    header_key = request.headers.get("x-access-key", "")
+    if header_key and hmac.compare_digest(header_key, ACCESS_KEY):
+        return True
+    return False
 
 
 def format_pkt_time(dt_utc: datetime) -> str:
@@ -156,11 +178,17 @@ def get_spot_usdt_symbols(session: requests.Session) -> Tuple[List[str], str]:
         return sorted(valid_spot), working_url
 
 
-def fetch_1h_klines(session: requests.Session, symbol: str, base_url: str, limit: int = 120) -> pd.DataFrame:
+def fetch_klines(
+    session: requests.Session,
+    symbol: str,
+    interval: str,
+    base_url: str,
+    limit: int = 120,
+) -> pd.DataFrame:
     raw, _ = fetch_json_with_fallback(
         session,
         "/api/v3/klines",
-        params={"symbol": symbol, "interval": "1h", "limit": limit},
+        params={"symbol": symbol, "interval": interval, "limit": limit},
         preferred_url=base_url,
         timeout=6,
     )
@@ -179,40 +207,41 @@ def fetch_1h_klines(session: requests.Session, symbol: str, base_url: str, limit
     return df[["open", "high", "low", "close", "volume"]]
 
 
-def check_only_bullish_divergence(
+def check_bullish_divergence_30m_gt_1h(
     df_1h: pd.DataFrame,
+    df_30m: pd.DataFrame,
     min_bars: int = 5,
     max_bars: int = 60,
     rsi_min: float = 25.0,
     rsi_max: float = 40.0,
 ) -> Optional[Dict[str, Any]]:
-    """
-    Exact Bullish Divergence (1H):
-    - Closed 1H candle (iloc[-2]) par pivot low bana ho aur live candle bounce kar rahi ho
-    - 1H RSI 25.0 se 40.0 ke darmiyan ho
-    - Price Lower Low (-0.5%+) & RSI Higher Low (+2.0+ points)
-    - Darmiyan mein RSI trendline unbroken ho aur swing bounce (+1.0%+) ho
-    """
-    if df_1h.empty or len(df_1h) < max_bars + 20:
+    if df_1h.empty or len(df_1h) < max_bars + 20 or df_30m.empty or len(df_30m) < 25:
         return None
 
-    rsi_s = calculate_rsi(df_1h["close"], 14)
+    rsi_1h_s = calculate_rsi(df_1h["close"], 14)
+    rsi_30m_s = calculate_rsi(df_30m["close"], 14)
+
     lows = df_1h["low"].to_numpy(dtype=float)
     highs = df_1h["high"].to_numpy(dtype=float)
     closes = df_1h["close"].to_numpy(dtype=float)
-    rsis = rsi_s.to_numpy(dtype=float)
+    rsis = rsi_1h_s.to_numpy(dtype=float)
 
     curr_idx = len(df_1h) - 2
     curr_rsi = float(rsis[curr_idx])
-    live_rsi = float(rsis[-1])
+    live_rsi_1h = float(rsis[-1])
+    rsi_30m = float(rsi_30m_s.iloc[-1])
 
-    if np.isnan(curr_rsi) or np.isnan(live_rsi):
+    if np.isnan(curr_rsi) or np.isnan(live_rsi_1h) or np.isnan(rsi_30m):
         return None
 
-    if not (rsi_min <= live_rsi <= rsi_max):
+    # 30m RSI zaroor 1H RSI se zyada ho
+    if not (rsi_30m > live_rsi_1h):
         return None
 
-    if not (live_rsi > curr_rsi and lows[curr_idx] <= lows[-1]):
+    if not (rsi_min <= live_rsi_1h <= rsi_max):
+        return None
+
+    if not (live_rsi_1h > curr_rsi and lows[curr_idx] <= lows[-1]):
         return None
 
     curr_low = float(lows[curr_idx])
@@ -256,7 +285,8 @@ def check_only_bullish_divergence(
         return {
             "timeframe": "60",
             "price": f"{price:.8f}".rstrip("0").rstrip("."),
-            "rsi_now": f"{curr_rsi:.1f}",
+            "rsi_now": f"{live_rsi_1h:.1f}",
+            "rsi_30m": f"{rsi_30m:.1f}",
             "rsi_prev": f"{prev_rsi:.1f}",
             "low_now": f"{curr_low:.8f}".rstrip("0").rstrip("."),
             "low_prev": f"{prev_low:.8f}".rstrip("0").rstrip("."),
@@ -270,8 +300,9 @@ def _scan_one_symbol(symbol: str, base_url: str, session: requests.Session) -> O
     if _stop_event.is_set() or not symbol.endswith("USDT"):
         return None
     try:
-        df_1h = fetch_1h_klines(session, symbol, base_url, limit=120)
-        sig = check_only_bullish_divergence(df_1h)
+        df_1h = fetch_klines(session, symbol, "1h", base_url, limit=120)
+        df_30m = fetch_klines(session, symbol, "30m", base_url, limit=60)
+        sig = check_bullish_divergence_30m_gt_1h(df_1h, df_30m)
         if not sig:
             return None
         now_dt = datetime.now(timezone.utc)
@@ -319,7 +350,7 @@ def _bg_loop() -> None:
                     with _lock:
                         prune_signals_locked(now_ts)
                         if sig:
-                            cd_key = f"DIV:{sig['symbol']}"
+                            cd_key = f"DIV30:{sig['symbol']}"
                             if (now_ts - ALERT_HISTORY.get(cd_key, 0.0)) >= ALERT_COOLDOWN_SECONDS:
                                 ALERT_HISTORY[cd_key] = now_ts
                                 SIGNALS.insert(0, sig)
@@ -355,8 +386,36 @@ def on_shutdown() -> None:
     _stop_event.set()
 
 
+@app.post("/api/login")
+async def login(request: Request):
+    body = await request.json()
+    key_input = str(body.get("key", "")).strip()
+    if not key_input or not hmac.compare_digest(key_input, ACCESS_KEY):
+        return JSONResponse({"ok": False, "error": "Invalid Access Key"}, status_code=401)
+
+    resp = JSONResponse({"ok": True})
+    resp.set_cookie(
+        key=COOKIE_NAME,
+        value=AUTH_TOKEN,
+        httponly=True,
+        samesite="lax",
+        max_age=60 * 60 * 24 * 30,
+        path="/",
+    )
+    return resp
+
+
+@app.post("/api/logout")
+def logout():
+    resp = JSONResponse({"ok": True})
+    resp.delete_cookie(COOKIE_NAME, path="/")
+    return resp
+
+
 @app.get("/api/signals")
-def get_signals():
+def get_signals(request: Request):
+    if not is_authorized(request):
+        return JSONResponse({"error": "Unauthorized"}, status_code=401)
     now_ts = time.time()
     with _lock:
         prune_signals_locked(now_ts)
@@ -367,7 +426,9 @@ def get_signals():
 
 
 @app.post("/api/clear")
-def clear_signals():
+def clear_signals(request: Request):
+    if not is_authorized(request):
+        return JSONResponse({"error": "Unauthorized"}, status_code=401)
     with _lock:
         SIGNALS.clear()
         ALERT_HISTORY.clear()
@@ -389,7 +450,49 @@ HTML_PAGE = """<!DOCTYPE html>
       min-height: 100vh;
       padding: 18px;
     }
-    .wrap { max-width: 1400px; margin: 0 auto; }
+    .lock-wrap {
+      min-height: 90vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .lock-card {
+      width: 100%;
+      max-width: 380px;
+      background: #090d16;
+      border: 1px solid #1e293b;
+      border-radius: 14px;
+      padding: 24px;
+      text-align: center;
+    }
+    .lock-title { font-size: 18px; font-weight: 900; color: #ffffff; }
+    .lock-sub { font-size: 12px; color: #34d399; font-weight: 700; margin-top: 4px; margin-bottom: 18px; }
+    .lock-input {
+      width: 100%;
+      background: #0e1524;
+      border: 1px solid #28354d;
+      color: #ffffff;
+      border-radius: 9px;
+      padding: 10px 12px;
+      font-size: 14px;
+      margin-bottom: 12px;
+      outline: none;
+    }
+    .lock-input:focus { border-color: #34d399; }
+    .lock-btn {
+      width: 100%;
+      background: #10b981;
+      color: #04120d;
+      border: none;
+      border-radius: 9px;
+      padding: 10px 14px;
+      font-size: 14px;
+      font-weight: 800;
+      cursor: pointer;
+    }
+    .lock-err { color: #fda4af; font-size: 12px; margin-top: 10px; min-height: 16px; }
+
+    .wrap { max-width: 1400px; margin: 0 auto; display: none; }
     .top-header {
       display: flex;
       justify-content: space-between;
@@ -445,7 +548,7 @@ HTML_PAGE = """<!DOCTYPE html>
       padding: 4px 11px;
       border-radius: 999px;
     }
-    .clear-btn {
+    .btn-sm {
       background: #1e1318;
       color: #fda4af;
       border: 1px solid #881337;
@@ -455,7 +558,16 @@ HTML_PAGE = """<!DOCTYPE html>
       font-weight: 700;
       cursor: pointer;
     }
-    .clear-btn:hover { background: #3b0d1c; }
+    .btn-lock {
+      background: #111827;
+      color: #cbd5e1;
+      border: 1px solid #334155;
+      border-radius: 8px;
+      padding: 6px 12px;
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+    }
     .coin-grid {
       display: flex;
       flex-wrap: wrap;
@@ -468,8 +580,8 @@ HTML_PAGE = """<!DOCTYPE html>
       border: 1px solid #28354d;
       border-radius: 10px;
       padding: 10px 14px;
-      min-width: 190px;
-      max-width: 270px;
+      min-width: 195px;
+      max-width: 275px;
       cursor: pointer;
       transition: 0.15s;
     }
@@ -485,11 +597,21 @@ HTML_PAGE = """<!DOCTYPE html>
   </style>
 </head>
 <body>
-  <div class="wrap">
+  <div class="lock-wrap" id="lockScreen">
+    <div class="lock-card">
+      <div class="lock-title">FREEDOM WITH AHMII</div>
+      <div class="lock-sub">PRIVATE LOCKED ACCESS</div>
+      <input type="password" id="keyInput" class="lock-input" placeholder="Enter Access Key" onkeydown="if(event.key==='Enter') unlockApp()" />
+      <button class="lock-btn" onclick="unlockApp()">Unlock</button>
+      <div class="lock-err" id="lockErr"></div>
+    </div>
+  </div>
+
+  <div class="wrap" id="appScreen">
     <div class="top-header">
       <div class="status-line">
         <span>Market: <b>SPOT USDT</b></span>
-        <span>Rule: <b>1H RSI 25–40 + Exact Bullish Divergence</b></span>
+        <span>Rule: <b>1H RSI 25–40 + Div + 30m RSI &gt; 1H RSI</b></span>
         <span>Scanned: <b id="stScan">0/0</b></span>
         <span>Cycle: <b id="stCycle">--</b></span>
       </div>
@@ -501,10 +623,11 @@ HTML_PAGE = """<!DOCTYPE html>
 
     <div class="panel">
       <div class="panel-head">
-        <span class="panel-title">BULLISH DIVERGENCE (1H)</span>
+        <span class="panel-title">BULLISH DIVERGENCE (1H + 30m &gt; 1H)</span>
         <div class="right-tools">
           <span class="cnt-badge" id="sigCount">0</span>
-          <button class="clear-btn" onclick="clearList()">Clear Signals</button>
+          <button class="btn-sm" onclick="clearList()">Clear Signals</button>
+          <button class="btn-lock" onclick="lockApp()">Lock</button>
         </div>
       </div>
       <div class="coin-grid" id="signalsGrid"></div>
@@ -512,9 +635,56 @@ HTML_PAGE = """<!DOCTYPE html>
   </div>
 
   <script>
+    let pollTimer = null;
+
+    function showLock(msg = "") {
+      if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+      document.getElementById("appScreen").style.display = "none";
+      document.getElementById("lockScreen").style.display = "flex";
+      document.getElementById("lockErr").textContent = msg;
+      document.getElementById("keyInput").focus();
+    }
+
+    function showApp() {
+      document.getElementById("lockScreen").style.display = "none";
+      document.getElementById("appScreen").style.display = "block";
+      document.getElementById("lockErr").textContent = "";
+      poll();
+      if (!pollTimer) pollTimer = setInterval(poll, 2000);
+    }
+
+    async function unlockApp() {
+      const key = document.getElementById("keyInput").value.trim();
+      if (!key) {
+        document.getElementById("lockErr").textContent = "Access key likhein.";
+        return;
+      }
+      try {
+        const res = await fetch("/api/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ key })
+        });
+        if (res.ok) {
+          document.getElementById("keyInput").value = "";
+          showApp();
+        } else {
+          document.getElementById("lockErr").textContent = "Ghalat access key!";
+        }
+      } catch (e) {
+        document.getElementById("lockErr").textContent = "Server se rabta nahi ho saka.";
+      }
+    }
+
+    async function lockApp() {
+      try { await fetch("/api/logout", { method: "POST" }); } catch (e) {}
+      showLock();
+    }
+
     async function clearList() {
       try {
-        await fetch("/api/clear", { method: "POST" });
+        const res = await fetch("/api/clear", { method: "POST" });
+        if (res.status === 401) return showLock();
       } catch (e) {}
       poll();
     }
@@ -527,7 +697,7 @@ HTML_PAGE = """<!DOCTYPE html>
       if (!items.length) {
         const div = document.createElement("div");
         div.className = "empty";
-        div.textContent = "Scanning Spot USDT for Exact Bullish Divergence (1H RSI 25–40)...";
+        div.textContent = "Scanning Spot USDT for Bullish Divergence (1H RSI 25–40 & 30m RSI > 1H RSI)...";
         grid.appendChild(div);
         return;
       }
@@ -544,7 +714,7 @@ HTML_PAGE = """<!DOCTYPE html>
         card.innerHTML = `
           <div class="sym">${s.symbol}</div>
           <div class="price">Price: ${s.price}</div>
-          <div class="info">1H RSI: ${s.rsi_now} &gt; Prev ${s.rsi_prev}</div>
+          <div class="info">1H RSI: ${s.rsi_now} (Prev ${s.rsi_prev}) · 30m: ${s.rsi_30m}</div>
           <div class="info">Low: ${s.low_now} &lt; Prev ${s.low_prev} (${s.candles}c)</div>
           <div class="time">Time: ${s.detected_at}</div>
         `;
@@ -555,6 +725,10 @@ HTML_PAGE = """<!DOCTYPE html>
     async function poll() {
       try {
         const res = await fetch("/api/signals");
+        if (res.status === 401) {
+          showLock();
+          return;
+        }
         const data = await res.json();
         const st = data.status || {};
         document.getElementById("stScan").textContent = `${st.scanned || 0}/${st.total || 0}`;
@@ -563,8 +737,15 @@ HTML_PAGE = """<!DOCTYPE html>
       } catch (e) {}
     }
 
-    poll();
-    setInterval(poll, 2000);
+    (async function init() {
+      try {
+        const res = await fetch("/api/signals");
+        if (res.ok) showApp();
+        else showLock();
+      } catch (e) {
+        showLock();
+      }
+    })();
   </script>
 </body>
 </html>
