@@ -26,7 +26,7 @@ SYMBOL_REFRESH_SECONDS = 900
 EXCLUDED_BASES = {
     "USDT", "USDC", "USDS", "BUSD", "FDUSD", "TUSD", "USDP", "DAI",
     "UST", "USTC", "USDE", "USD1", "PYUSD", "USDD", "EUR", "TRY",
-    "BRL", "GBP", "AUD", "BIDR", "PAXG",
+    "BRL", "GBP", "AUD", "BIDR", "PAXG", "UVXYB", "SQQQB", "SKDDB",
 }
 
 app = FastAPI(title="FREEDOM WITH AHMII")
@@ -114,9 +114,17 @@ def fetch_json_with_fallback(
 
 def get_spot_usdt_symbols(session: requests.Session) -> Tuple[List[str], str]:
     info_data, working_url = fetch_json_with_fallback(session, "/api/v3/exchangeInfo", timeout=8)
-    valid_spot: Set[str] = set()
+    symbols_raw = info_data.get("symbols", [])
 
-    for s in info_data.get("symbols", []):
+    base_pair_count: Dict[str, int] = {}
+    for s in symbols_raw:
+        if s.get("status") == "TRADING" and s.get("isSpotTradingAllowed") is True:
+            b = s.get("baseAsset", "")
+            if b:
+                base_pair_count[b] = base_pair_count.get(b, 0) + 1
+
+    valid_spot: Set[str] = set()
+    for s in symbols_raw:
         base = s.get("baseAsset", "")
         quote = s.get("quoteAsset", "")
         sym = s.get("symbol", "")
@@ -126,6 +134,7 @@ def get_spot_usdt_symbols(session: requests.Session) -> Tuple[List[str], str]:
             and s.get("status") == "TRADING"
             and s.get("isSpotTradingAllowed") is True
             and base not in EXCLUDED_BASES
+            and base_pair_count.get(base, 0) >= 2
             and not any(base.endswith(x) for x in ("UP", "DOWN", "BULL", "BEAR"))
         ):
             valid_spot.add(sym)
@@ -172,49 +181,88 @@ def fetch_1h_klines(session: requests.Session, symbol: str, base_url: str, limit
 
 def check_only_bullish_divergence(
     df_1h: pd.DataFrame,
-    min_bars: int = 4,
+    min_bars: int = 5,
     max_bars: int = 60,
     rsi_min: float = 25.0,
     rsi_max: float = 40.0,
 ) -> Optional[Dict[str, Any]]:
     """
-    Sirf Akela Bullish Divergence (1H):
-    - 1H RSI (14) 25.0 se 40.0 ke darmiyan ho
-    - 4 se 60 candles ke andar Price Lower Low (curr_low < prev_low)
-    - Aur 1H RSI Higher Low (curr_rsi > prev_rsi)
+    Exact Bullish Divergence (1H):
+    - Closed 1H candle (iloc[-2]) par pivot low bana ho aur live candle bounce kar rahi ho
+    - 1H RSI 25.0 se 40.0 ke darmiyan ho
+    - Price Lower Low (-0.5%+) & RSI Higher Low (+2.0+ points)
+    - Darmiyan mein RSI trendline unbroken ho aur swing bounce (+1.0%+) ho
     """
-    if df_1h.empty or len(df_1h) < max_bars + 15:
+    if df_1h.empty or len(df_1h) < max_bars + 20:
         return None
 
     rsi_s = calculate_rsi(df_1h["close"], 14)
-    curr_rsi = float(rsi_s.iloc[-1])
-    if np.isnan(curr_rsi) or not (rsi_min <= curr_rsi <= rsi_max):
-        return None
-
     lows = df_1h["low"].to_numpy(dtype=float)
+    highs = df_1h["high"].to_numpy(dtype=float)
     closes = df_1h["close"].to_numpy(dtype=float)
     rsis = rsi_s.to_numpy(dtype=float)
 
-    curr_idx = len(df_1h) - 1
+    curr_idx = len(df_1h) - 2
+    curr_rsi = float(rsis[curr_idx])
+    live_rsi = float(rsis[-1])
+
+    if np.isnan(curr_rsi) or np.isnan(live_rsi):
+        return None
+
+    if not (rsi_min <= live_rsi <= rsi_max):
+        return None
+
+    if not (live_rsi > curr_rsi and lows[curr_idx] <= lows[-1]):
+        return None
+
     curr_low = float(lows[curr_idx])
 
-    for prev_idx in range(curr_idx - min_bars, max(1, curr_idx - max_bars), -1):
-        if lows[prev_idx] <= lows[prev_idx - 1] and lows[prev_idx] <= lows[prev_idx + 1]:
-            prev_low = float(lows[prev_idx])
-            prev_rsi = float(rsis[prev_idx])
+    for prev_idx in range(curr_idx - min_bars, max(3, curr_idx - max_bars), -1):
+        is_pivot_low = (
+            lows[prev_idx] < float(np.min(lows[prev_idx - 3 : prev_idx]))
+            and lows[prev_idx] <= float(np.min(lows[prev_idx + 1 : prev_idx + 4]))
+        )
+        if not is_pivot_low:
+            continue
 
-            if not np.isnan(prev_rsi) and curr_low < prev_low and curr_rsi > prev_rsi:
-                price = float(closes[-1])
-                candles_apart = curr_idx - prev_idx
-                return {
-                    "timeframe": "60",
-                    "price": f"{price:.8f}".rstrip("0").rstrip("."),
-                    "rsi_now": f"{curr_rsi:.1f}",
-                    "rsi_prev": f"{prev_rsi:.1f}",
-                    "low_now": f"{curr_low:.8f}".rstrip("0").rstrip("."),
-                    "low_prev": f"{prev_low:.8f}".rstrip("0").rstrip("."),
-                    "candles": candles_apart,
-                }
+        prev_low = float(lows[prev_idx])
+        prev_rsi = float(rsis[prev_idx])
+        if np.isnan(prev_rsi):
+            continue
+
+        if curr_low >= prev_low * 0.995:
+            continue
+
+        rsi_diff = curr_rsi - prev_rsi
+        if rsi_diff < 2.0:
+            continue
+
+        mid_high = float(np.max(highs[prev_idx + 1 : curr_idx]))
+        if mid_high < prev_low * 1.01:
+            continue
+
+        bar_diff = curr_idx - prev_idx
+        slope = rsi_diff / bar_diff
+        broken = False
+        for k in range(1, bar_diff):
+            line_rsi = prev_rsi + slope * k
+            if rsis[prev_idx + k] < (line_rsi - 0.5):
+                broken = True
+                break
+        if broken:
+            continue
+
+        price = float(closes[-1])
+        return {
+            "timeframe": "60",
+            "price": f"{price:.8f}".rstrip("0").rstrip("."),
+            "rsi_now": f"{curr_rsi:.1f}",
+            "rsi_prev": f"{prev_rsi:.1f}",
+            "low_now": f"{curr_low:.8f}".rstrip("0").rstrip("."),
+            "low_prev": f"{prev_low:.8f}".rstrip("0").rstrip("."),
+            "candles": bar_diff,
+        }
+
     return None
 
 
@@ -441,7 +489,7 @@ HTML_PAGE = """<!DOCTYPE html>
     <div class="top-header">
       <div class="status-line">
         <span>Market: <b>SPOT USDT</b></span>
-        <span>Rule: <b>1H RSI 25–40 + Bullish Divergence</b></span>
+        <span>Rule: <b>1H RSI 25–40 + Exact Bullish Divergence</b></span>
         <span>Scanned: <b id="stScan">0/0</b></span>
         <span>Cycle: <b id="stCycle">--</b></span>
       </div>
@@ -479,7 +527,7 @@ HTML_PAGE = """<!DOCTYPE html>
       if (!items.length) {
         const div = document.createElement("div");
         div.className = "empty";
-        div.textContent = "Scanning Spot USDT for Bullish Divergence (1H RSI 25–40)...";
+        div.textContent = "Scanning Spot USDT for Exact Bullish Divergence (1H RSI 25–40)...";
         grid.appendChild(div);
         return;
       }
