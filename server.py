@@ -19,9 +19,12 @@ BASE_URL = (
     if MARKET_TYPE == "FUTURES"
     else "https://data-api.binance.vision"
 )
-SCAN_INTERVAL_SEC = int(os.getenv("SCAN_INTERVAL_SEC", "120"))
-MAX_SYMBOLS = int(os.getenv("MAX_SYMBOLS", "120"))
-SCAN_WORKERS = int(os.getenv("SCAN_WORKERS", "8"))
+# 0 means start next scan immediately after completing current cycle
+SCAN_INTERVAL_SEC = int(os.getenv("SCAN_INTERVAL_SEC", "0"))
+# 0 means scan ALL Binance Spot USDT coins
+MAX_SYMBOLS = int(os.getenv("MAX_SYMBOLS", "0"))
+MIN_QUOTE_VOLUME = float(os.getenv("MIN_QUOTE_VOLUME", "0"))
+SCAN_WORKERS = int(os.getenv("SCAN_WORKERS", "10"))
 PKT_TZ = timezone(timedelta(hours=5))
 
 app = FastAPI(title="Freedom With Ahmii - Live Divergence Scanner")
@@ -41,6 +44,7 @@ _scan_status: Dict[str, Any] = {
     "is_running": False,
     "last_scan_pkt": "Stopped (Click 'Start Scan')",
     "scanned_pairs": 0,
+    "total_pairs": 0,
     "total_signals": 0,
     "market": MARKET_TYPE,
 }
@@ -90,32 +94,54 @@ def fetch_klines(
     return df
 
 
-def get_top_usdt_symbols(session: requests.Session, base_url: str) -> List[str]:
-    endpoint = "/fapi/v1/ticker/24hr" if "fapi." in base_url else "/api/v3/ticker/24hr"
+def get_all_spot_usdt_symbols(session: requests.Session, base_url: str) -> List[str]:
+    if "fapi." not in base_url:
+        # Fetch active Spot trading pairs from exchangeInfo
+        ex_resp = session.get(f"{base_url}/api/v3/exchangeInfo", timeout=20)
+        ex_resp.raise_for_status()
+        ex_data = ex_resp.json()
+        excluded_substrings = (
+            "UPUSDT", "DOWNUSDT", "BULLUSDT", "BEARUSDT",
+            "USDCUSDT", "FDUSDUSDT", "TUSDUSDT", "USDPUSDT",
+            "EURUSDT", "GBPUSDT", "BRLUSDT", "AEURUSDT", "EURIUSDT",
+        )
+        symbols: List[str] = []
+        for item in ex_data.get("symbols", []):
+            sym = item.get("symbol", "")
+            quote = item.get("quoteAsset", "")
+            status = item.get("status", "")
+            if status != "TRADING":
+                continue
+            if quote != "USDT" or not sym.endswith("USDT"):
+                continue
+            if any(bad in sym for bad in excluded_substrings):
+                continue
+            symbols.append(sym)
+
+        symbols = sorted(set(symbols))
+        if MAX_SYMBOLS > 0:
+            symbols = symbols[:MAX_SYMBOLS]
+        return symbols
+
+    # Fallback if FUTURES mode is configured via env
+    endpoint = "/fapi/v1/ticker/24hr"
     resp = session.get(f"{base_url}{endpoint}", timeout=15)
     resp.raise_for_status()
     tickers = resp.json()
-
     valid = []
-    excluded_substrings = (
-        "UPUSDT", "DOWNUSDT", "BULLUSDT", "BEARUSDT",
-        "USDCUSDT", "FDUSDUSDT", "TUSDUSDT", "USDPUSDT",
-    )
     for t in tickers:
         sym = t.get("symbol", "")
         if not sym.endswith("USDT"):
-            continue
-        if any(bad in sym for bad in excluded_substrings):
             continue
         try:
             q_vol = float(t.get("quoteVolume", 0.0))
         except (ValueError, TypeError):
             q_vol = 0.0
-        if q_vol > 5_000_000:
+        if q_vol >= MIN_QUOTE_VOLUME:
             valid.append((sym, q_vol))
-
     valid.sort(key=lambda x: x[1], reverse=True)
-    return [s[0] for s in valid[:MAX_SYMBOLS]]
+    names = [s[0] for s in valid]
+    return names[:MAX_SYMBOLS] if MAX_SYMBOLS > 0 else names
 
 
 def _find_1h_divergence(
@@ -299,10 +325,12 @@ def _scanner_loop() -> None:
 
     while not _stop_event.is_set():
         try:
+            symbols = get_all_spot_usdt_symbols(setup_session, BASE_URL)
             with _signals_lock:
-                _scan_status["last_scan_pkt"] = "Scanning markets now..."
+                _scan_status["total_pairs"] = len(symbols)
+                _scan_status["scanned_pairs"] = 0
+                _scan_status["last_scan_pkt"] = f"Scanning all {len(symbols)} Spot USDT pairs..."
 
-            symbols = get_top_usdt_symbols(setup_session, BASE_URL)
             found: List[Dict[str, Any]] = []
             completed_count = 0
 
@@ -318,7 +346,7 @@ def _scanner_loop() -> None:
                     if res:
                         found.append(res)
                     completed_count += 1
-                    if completed_count % 8 == 0 or completed_count == len(symbols):
+                    if completed_count % 10 == 0 or completed_count == len(symbols):
                         with _signals_lock:
                             _scan_status["scanned_pairs"] = completed_count
                             _scan_status["total_signals"] = len(found)
@@ -329,15 +357,17 @@ def _scanner_loop() -> None:
                 with _signals_lock:
                     _active_signals.clear()
                     _active_signals.extend(found)
-                    _scan_status["last_scan_pkt"] = now_pkt
+                    _scan_status["last_scan_pkt"] = f"Cycle done ({now_pkt}) — restarting..."
                     _scan_status["scanned_pairs"] = len(symbols)
+                    _scan_status["total_pairs"] = len(symbols)
                     _scan_status["total_signals"] = len(found)
 
         except Exception as exc:
             with _signals_lock:
                 _scan_status["last_scan_pkt"] = f"Error: {exc}"
 
-        _stop_event.wait(SCAN_INTERVAL_SEC)
+        if SCAN_INTERVAL_SEC > 0:
+            _stop_event.wait(SCAN_INTERVAL_SEC)
 
     setup_session.close()
     with _signals_lock:
@@ -359,7 +389,9 @@ def start_scan() -> JSONResponse:
         _stop_event.clear()
         with _signals_lock:
             _scan_status["is_running"] = True
-            _scan_status["last_scan_pkt"] = "Starting scan..."
+            _scan_status["scanned_pairs"] = 0
+            _scan_status["total_pairs"] = 0
+            _scan_status["last_scan_pkt"] = "Starting full Spot USDT scan..."
         _scanner_thread = threading.Thread(target=_scanner_loop, daemon=True)
         _scanner_thread.start()
     return JSONResponse({"ok": True, "message": "Scanner started"})
@@ -428,7 +460,7 @@ def dashboard() -> str:
 <body>
   <div class="wrap">
     <div class="header">
-      <h1>1H Bullish Divergence (1H RSI &le; 40 &amp; 30m RSI &gt; 1H RSI)</h1>
+      <h1>1H Bullish Divergence (All Spot USDT &bull; 1H RSI &le; 40 &amp; 30m RSI &gt; 1H RSI)</h1>
       <div class="controls">
         <button id="btnStart" class="btn-start" onclick="controlScan('start')">Start Scan</button>
         <button id="btnStop" class="btn-stop" onclick="controlScan('stop')" disabled>Stop Scan</button>
@@ -449,7 +481,7 @@ def dashboard() -> str:
         </tr>
       </thead>
       <tbody id="rows">
-        <tr><td colspan="8" class="empty">Click "Start Scan" button above to begin scanning.</td></tr>
+        <tr><td colspan="8" class="empty">Click "Start Scan" button above to begin scanning all Spot USDT coins.</td></tr>
       </tbody>
     </table>
   </div>
@@ -475,13 +507,14 @@ def dashboard() -> str:
         document.getElementById('btnStart').disabled = running;
         document.getElementById('btnStop').disabled = !running;
 
+        const pairText = st.total_pairs ? `${st.scanned_pairs || 0}/${st.total_pairs}` : `${st.scanned_pairs || 0}`;
         document.getElementById('status').textContent =
-          `Status: ${running ? 'RUNNING' : 'STOPPED'} | Market: ${st.market || 'SPOT'} | Pairs: ${st.scanned_pairs || 0} | Signals: ${st.total_signals || 0} | Info: ${st.last_scan_pkt || ''}`;
+          `Status: ${running ? 'RUNNING (Continuous)' : 'STOPPED'} | Market: ${st.market || 'SPOT'} | Pairs: ${pairText} | Signals: ${st.total_signals || 0} | Info: ${st.last_scan_pkt || ''}`;
 
         const rows = document.getElementById('rows');
         if (!data.signals || data.signals.length === 0) {
           rows.innerHTML = running
-            ? '<tr><td colspan="8" class="empty">Scanning markets for high-accuracy setups (1H RSI &le; 40)... (Auto-refreshing every 5s)</td></tr>'
+            ? '<tr><td colspan="8" class="empty">Scanning all Binance Spot USDT coins (1H RSI &le; 40)... (Auto-refreshing every 5s)</td></tr>'
             : '<tr><td colspan="8" class="empty">Scanner stopped. Click "Start Scan" to start scanning.</td></tr>';
           return;
         }
