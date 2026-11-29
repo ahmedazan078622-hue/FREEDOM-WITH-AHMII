@@ -96,7 +96,6 @@ def fetch_klines(
 
 def get_all_spot_usdt_symbols(session: requests.Session, base_url: str) -> List[str]:
     if "fapi." not in base_url:
-        # Fetch active Spot trading pairs from exchangeInfo
         ex_resp = session.get(f"{base_url}/api/v3/exchangeInfo", timeout=20)
         ex_resp.raise_for_status()
         ex_data = ex_resp.json()
@@ -123,7 +122,6 @@ def get_all_spot_usdt_symbols(session: requests.Session, base_url: str) -> List[
             symbols = symbols[:MAX_SYMBOLS]
         return symbols
 
-    # Fallback if FUTURES mode is configured via env
     endpoint = "/fapi/v1/ticker/24hr"
     resp = session.get(f"{base_url}{endpoint}", timeout=15)
     resp.raise_for_status()
@@ -142,6 +140,20 @@ def get_all_spot_usdt_symbols(session: requests.Session, base_url: str) -> List[
     valid.sort(key=lambda x: x[1], reverse=True)
     names = [s[0] for s in valid]
     return names[:MAX_SYMBOLS] if MAX_SYMBOLS > 0 else names
+
+
+def _has_bullish_or_rejection_wick(
+    open_p: float,
+    high_p: float,
+    low_p: float,
+    close_p: float,
+    min_wick_ratio: float = 0.45,
+) -> bool:
+    if close_p > open_p:
+        return True
+    candle_range = max(high_p - low_p, 1e-9)
+    lower_wick = min(open_p, close_p) - low_p
+    return (lower_wick / candle_range) >= min_wick_ratio
 
 
 def _find_1h_divergence(
@@ -196,22 +208,18 @@ def _find_1h_divergence(
     ):
         return None
 
-    # 4. Bounce Confirmation
+    # 4. Bounce Confirmation: Live candle closed candle se upar ho
     if closes[live_idx] <= closes[curr_idx] or (live_rsi_1h - curr_rsi) < 1.2:
         return None
 
-    # 5. Bullish Candle Confirmation
-    c_open = opens[curr_idx]
-    c_close = closes[curr_idx]
-    c_low = lows[curr_idx]
-    c_high = highs[curr_idx]
-    candle_range = max(c_high - c_low, 1e-9)
-    lower_wick = min(c_open, c_close) - c_low
-
-    is_green_curr = c_close > c_open
-    is_pinbar_curr = (lower_wick / candle_range) >= 0.45
-    is_green_live = closes[live_idx] > opens[live_idx]
-    if not ((is_green_curr or is_pinbar_curr) and is_green_live):
+    # 5. Bullish Candle ya Rejection Wick (red candle bhi chalegi agar lower wick >= 45% ho)
+    curr_ok = _has_bullish_or_rejection_wick(
+        opens[curr_idx], highs[curr_idx], lows[curr_idx], closes[curr_idx], 0.45
+    )
+    live_ok = _has_bullish_or_rejection_wick(
+        opens[live_idx], highs[live_idx], lows[live_idx], closes[live_idx], 0.45
+    )
+    if not (curr_ok and live_ok):
         return None
 
     # 6. Volume filter
