@@ -1,6 +1,7 @@
 import os
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
@@ -20,6 +21,7 @@ BASE_URL = (
 )
 SCAN_INTERVAL_SEC = int(os.getenv("SCAN_INTERVAL_SEC", "120"))
 MAX_SYMBOLS = int(os.getenv("MAX_SYMBOLS", "120"))
+SCAN_WORKERS = int(os.getenv("SCAN_WORKERS", "8"))
 PKT_TZ = timezone(timedelta(hours=5))
 
 app = FastAPI(title="Freedom With Ahmii - Live Divergence Scanner")
@@ -267,9 +269,11 @@ def _find_1h_divergence(
     return None
 
 
-def _scan_one_symbol(symbol: str, base_url: str, session: requests.Session) -> Optional[Dict[str, Any]]:
+def _scan_one_symbol(symbol: str, base_url: str) -> Optional[Dict[str, Any]]:
     if _stop_event.is_set() or not symbol.endswith("USDT"):
         return None
+    session = requests.Session()
+    session.headers.update({"User-Agent": "FreedomWithAhmiiScanner/1.0"})
     try:
         df_1h = fetch_klines(session, symbol, "1h", base_url, limit=250)
         df_30m = fetch_klines(session, symbol, "30m", base_url, limit=50)
@@ -285,31 +289,40 @@ def _scan_one_symbol(symbol: str, base_url: str, session: requests.Session) -> O
         return sig
     except Exception:
         return None
+    finally:
+        session.close()
 
 
 def _scanner_loop() -> None:
-    session = requests.Session()
-    session.headers.update({"User-Agent": "FreedomWithAhmiiScanner/1.0"})
+    setup_session = requests.Session()
+    setup_session.headers.update({"User-Agent": "FreedomWithAhmiiScanner/1.0"})
 
     while not _stop_event.is_set():
         try:
             with _signals_lock:
                 _scan_status["last_scan_pkt"] = "Scanning markets now..."
 
-            symbols = get_top_usdt_symbols(session, BASE_URL)
+            symbols = get_top_usdt_symbols(setup_session, BASE_URL)
             found: List[Dict[str, Any]] = []
+            completed_count = 0
 
-            for idx, sym in enumerate(symbols, start=1):
-                if _stop_event.is_set():
-                    break
-                res = _scan_one_symbol(sym, BASE_URL, session)
-                if res:
-                    found.append(res)
-                if idx % 10 == 0 or idx == len(symbols):
-                    with _signals_lock:
-                        _scan_status["scanned_pairs"] = idx
-                        _scan_status["total_signals"] = len(found)
-                time.sleep(0.10)
+            with ThreadPoolExecutor(max_workers=SCAN_WORKERS) as executor:
+                futures = {
+                    executor.submit(_scan_one_symbol, sym, BASE_URL): sym
+                    for sym in symbols
+                }
+                for fut in as_completed(futures):
+                    if _stop_event.is_set():
+                        break
+                    res = fut.result()
+                    if res:
+                        found.append(res)
+                    completed_count += 1
+                    if completed_count % 8 == 0 or completed_count == len(symbols):
+                        with _signals_lock:
+                            _scan_status["scanned_pairs"] = completed_count
+                            _scan_status["total_signals"] = len(found)
+                    time.sleep(0.02)
 
             if not _stop_event.is_set():
                 now_pkt = format_pkt_time(datetime.now(timezone.utc))
@@ -326,6 +339,7 @@ def _scanner_loop() -> None:
 
         _stop_event.wait(SCAN_INTERVAL_SEC)
 
+    setup_session.close()
     with _signals_lock:
         _scan_status["is_running"] = False
         _scan_status["last_scan_pkt"] = "Stopped"
