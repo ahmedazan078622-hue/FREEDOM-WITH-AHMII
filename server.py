@@ -120,8 +120,8 @@ def _find_1h_divergence(
     df_1h: pd.DataFrame,
     df_30m: pd.DataFrame,
     min_bars: int = 5,
-    max_bars: int = 60,
-    rsi_min: float = 22.0,
+    max_bars: int = 50,
+    rsi_min: float = 20.0,
     rsi_max: float = 40.0,
 ) -> Optional[Dict[str, Any]]:
     if df_1h is None or df_1h.empty or len(df_1h) < 210:
@@ -141,52 +141,63 @@ def _find_1h_divergence(
     ema200 = ema_200_s.to_numpy(dtype=float)
 
     live_idx = len(df_1h) - 1
-    prev_closed_idx = len(df_1h) - 2
+    curr_idx = len(df_1h) - 2
 
     live_rsi_1h = float(rsis[live_idx])
-    closed_rsi_1h = float(rsis[prev_closed_idx])
+    curr_rsi = float(rsis[curr_idx])
     rsi_30m_val = float(rsi_30m_s.iloc[-1])
 
-    if np.isnan(live_rsi_1h) or np.isnan(closed_rsi_1h) or np.isnan(rsi_30m_val):
+    if np.isnan(live_rsi_1h) or np.isnan(curr_rsi) or np.isnan(rsi_30m_val):
         return None
 
-    # STRICT RULE: 30m RSI har haal mein 1H RSI se zyada hona chahiye
+    # 1. STRICT CAP: 1H ka RSI (live aur bottom dono) 40.0 se zyada ho to signal nahi aayega
+    if live_rsi_1h > rsi_max or curr_rsi > rsi_max:
+        return None
+    if not (rsi_min <= curr_rsi <= rsi_max):
+        return None
+
+    # 2. STRICT 30m RULE: 30m RSI har haal mein 1H RSI se zyada hona chahiye
     if rsi_30m_val <= live_rsi_1h:
         return None
 
-    # 1H RSI bounce confirmation
-    if (live_rsi_1h - closed_rsi_1h) < 1.5:
+    # 3. Confirmed Pivot Low on curr_idx
+    if not (
+        lows[curr_idx] < lows[curr_idx - 1]
+        and lows[curr_idx] <= lows[curr_idx - 2]
+        and lows[live_idx] > lows[curr_idx]
+    ):
         return None
 
-    # Bullish Candle Confirmation (Green candle ya strong lower-wick rejection)
-    c_open = opens[prev_closed_idx]
-    c_close = closes[prev_closed_idx]
-    c_low = lows[prev_closed_idx]
-    c_high = highs[prev_closed_idx]
+    # 4. Bounce Confirmation
+    if closes[live_idx] <= closes[curr_idx] or (live_rsi_1h - curr_rsi) < 1.2:
+        return None
+
+    # 5. Bullish Candle Confirmation
+    c_open = opens[curr_idx]
+    c_close = closes[curr_idx]
+    c_low = lows[curr_idx]
+    c_high = highs[curr_idx]
     candle_range = max(c_high - c_low, 1e-9)
     lower_wick = min(c_open, c_close) - c_low
 
-    is_green_candle = c_close > c_open
-    is_pinbar_rejection = (lower_wick / candle_range) >= 0.45
-    if not (is_green_candle or is_pinbar_rejection):
+    is_green_curr = c_close > c_open
+    is_pinbar_curr = (lower_wick / candle_range) >= 0.45
+    is_green_live = closes[live_idx] > opens[live_idx]
+    if not ((is_green_curr or is_pinbar_curr) and is_green_live):
         return None
 
-    # Volume filter
+    # 6. Volume filter
     if "volume" in df_1h.columns:
         vols = df_1h["volume"].to_numpy(dtype=float)
         avg_vol = float(np.mean(vols[-22:-2]))
-        if avg_vol > 0 and vols[prev_closed_idx] < (avg_vol * 0.7):
+        if avg_vol > 0 and vols[curr_idx] < (avg_vol * 0.75):
             return None
 
-    curr_idx = live_idx if lows[live_idx] < lows[prev_closed_idx] else prev_closed_idx
     curr_low = float(lows[curr_idx])
-    curr_rsi = float(rsis[curr_idx])
-    if np.isnan(curr_rsi):
-        return None
-
-    is_uptrend = closes[prev_closed_idx] > ema200[prev_closed_idx]
+    is_uptrend = closes[curr_idx] > ema200[curr_idx]
     price = float(closes[live_idx])
 
+    # 7. Pichla Strong Swing Low dhoondhein
     start_idx = max(2, curr_idx - max_bars)
     end_idx = curr_idx - min_bars
 
@@ -205,39 +216,47 @@ def _find_1h_divergence(
         prev_low = float(lows[prev_idx])
         prev_rsi = float(rsis[prev_idx])
 
-        between_closes = closes[prev_idx + 1 : curr_idx]
-        if len(between_closes) > 0 and np.min(between_closes) < curr_low:
+        between_lows = lows[prev_idx + 1 : curr_idx]
+        between_rsis = rsis[prev_idx + 1 : curr_idx]
+        if len(between_lows) == 0:
             continue
 
-        bar_diff = max(1, int(curr_idx - prev_idx))
+        bar_diff = int(curr_idx - prev_idx)
 
-        # CASE A: REGULAR BULLISH (Oversold Reversal)
-        if rsi_min <= curr_rsi <= rsi_max:
-            price_drop_pct = (prev_low - curr_low) / prev_low
-            rsi_gain = curr_rsi - prev_rsi
-            if price_drop_pct >= 0.0025 and rsi_gain >= 3.0:
-                return {
-                    "type": "REGULAR_BULLISH",
-                    "timeframe": "60",
-                    "price": f"{price:.8f}".rstrip("0").rstrip("."),
-                    "rsi_now": f"{live_rsi_1h:.1f}",
-                    "rsi_prev": f"{prev_rsi:.1f}",
-                    "rsi_30m": f"{rsi_30m_val:.1f}",
-                    "low_now": f"{curr_low:.8f}".rstrip("0").rstrip("."),
-                    "low_prev": f"{prev_low:.8f}".rstrip("0").rstrip("."),
-                    "candles": bar_diff,
-                }
+        # CASE A: REGULAR BULLISH (Price Lower Low | RSI Higher Low)
+        price_drop_pct = (prev_low - curr_low) / prev_low
+        rsi_gain = curr_rsi - prev_rsi
+        clean_price_reg = np.min(between_lows) > curr_low
+        clean_rsi_reg = np.min(between_rsis) >= prev_rsi
 
-        # CASE B: HIDDEN BULLISH (Uptrend Continuation above EMA 200)
-        if is_uptrend and (32.0 <= curr_rsi <= 52.0):
+        if clean_price_reg and clean_rsi_reg and price_drop_pct >= 0.005 and rsi_gain >= 3.0:
+            return {
+                "type": "REGULAR_BULLISH",
+                "timeframe": "60",
+                "price": f"{price:.8f}".rstrip("0").rstrip("."),
+                "rsi_now": f"{live_rsi_1h:.1f}",
+                "rsi_bottom": f"{curr_rsi:.1f}",
+                "rsi_prev": f"{prev_rsi:.1f}",
+                "rsi_30m": f"{rsi_30m_val:.1f}",
+                "low_now": f"{curr_low:.8f}".rstrip("0").rstrip("."),
+                "low_prev": f"{prev_low:.8f}".rstrip("0").rstrip("."),
+                "candles": bar_diff,
+            }
+
+        # CASE B: HIDDEN BULLISH (Uptrend above EMA 200, 1H RSI <= 40.0)
+        if is_uptrend and (30.0 <= curr_rsi <= rsi_max):
             price_higher_pct = (curr_low - prev_low) / prev_low
             rsi_drop = prev_rsi - curr_rsi
-            if price_higher_pct >= 0.0025 and rsi_drop >= 3.0:
+            clean_price_hid = np.min(between_lows) >= prev_low
+            clean_rsi_hid = np.min(between_rsis) > curr_rsi
+
+            if clean_price_hid and clean_rsi_hid and price_higher_pct >= 0.005 and rsi_drop >= 3.0:
                 return {
                     "type": "HIDDEN_BULLISH",
                     "timeframe": "60",
                     "price": f"{price:.8f}".rstrip("0").rstrip("."),
                     "rsi_now": f"{live_rsi_1h:.1f}",
+                    "rsi_bottom": f"{curr_rsi:.1f}",
                     "rsi_prev": f"{prev_rsi:.1f}",
                     "rsi_30m": f"{rsi_30m_val:.1f}",
                     "low_now": f"{curr_low:.8f}".rstrip("0").rstrip("."),
@@ -368,7 +387,7 @@ def dashboard() -> str:
   <title>Freedom With Ahmii — Live Bullish Divergence Scanner</title>
   <style>
     body { font-family: system-ui, -apple-system, sans-serif; background: #0b0f19; color: #e5e7eb; margin: 0; padding: 20px; }
-    .wrap { max-width: 1140px; margin: 0 auto; }
+    .wrap { max-width: 1160px; margin: 0 auto; }
     .header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 16px; }
     h1 { font-size: 1.35rem; margin: 0; color: #38bdf8; }
     .controls { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
@@ -387,13 +406,15 @@ def dashboard() -> str:
     .reg { background: #064e3b; color: #6ee7b7; }
     .hid { background: #1e3a8a; color: #93c5fd; }
     .candles-pill { background: #1f2937; color: #fbbf24; padding: 3px 8px; border-radius: 6px; font-weight: 600; font-size: 0.82rem; }
+    .sym-link { color: #f8fafc; text-decoration: none; font-weight: 700; }
+    .sym-link:hover { color: #38bdf8; text-decoration: underline; }
     .empty { text-align: center; padding: 36px; color: #9ca3af; }
   </style>
 </head>
 <body>
   <div class="wrap">
     <div class="header">
-      <h1>1H Bullish Divergence Scanner (30m RSI &gt; 1H RSI)</h1>
+      <h1>1H Bullish Divergence (1H RSI &le; 40 &amp; 30m RSI &gt; 1H RSI)</h1>
       <div class="controls">
         <button id="btnStart" class="btn-start" onclick="controlScan('start')">Start Scan</button>
         <button id="btnStop" class="btn-stop" onclick="controlScan('stop')" disabled>Stop Scan</button>
@@ -446,14 +467,15 @@ def dashboard() -> str:
         const rows = document.getElementById('rows');
         if (!data.signals || data.signals.length === 0) {
           rows.innerHTML = running
-            ? '<tr><td colspan="8" class="empty">Scanning markets for high-accuracy setups... (Auto-refreshing every 5s)</td></tr>'
+            ? '<tr><td colspan="8" class="empty">Scanning markets for high-accuracy setups (1H RSI &le; 40)... (Auto-refreshing every 5s)</td></tr>'
             : '<tr><td colspan="8" class="empty">Scanner stopped. Click "Start Scan" to start scanning.</td></tr>';
           return;
         }
         rows.innerHTML = data.signals.map(s => {
           const cls = s.type === 'HIDDEN_BULLISH' ? 'hid' : 'reg';
+          const chartUrl = `https://gocharting.com/terminal?ticker=BINANCE:${s.symbol}`;
           return `<tr>
-            <td><strong>${s.symbol}</strong></td>
+            <td><a class="sym-link" href="${chartUrl}" target="_blank" rel="noopener">${s.symbol} &#8599;</a></td>
             <td><span class="badge ${cls}">${s.type}</span></td>
             <td>$${s.price}</td>
             <td>${s.rsi_prev} &rarr; <strong>${s.rsi_now}</strong></td>
