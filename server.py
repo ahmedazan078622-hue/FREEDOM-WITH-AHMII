@@ -27,7 +27,7 @@ MIN_QUOTE_VOLUME = float(os.getenv("MIN_QUOTE_VOLUME", "0"))
 SCAN_WORKERS = int(os.getenv("SCAN_WORKERS", "10"))
 PKT_TZ = timezone(timedelta(hours=5))
 
-app = FastAPI(title="Freedom With Ahmii - Live Divergence Scanner")
+app = FastAPI(title="Freedom With Ahmii - Dual Scanner")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -35,14 +35,30 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-_stop_event = threading.Event()
-_scanner_thread: Optional[threading.Thread] = None
+_stop_div = threading.Event()
+_stop_v1 = threading.Event()
+
+_thread_div: Optional[threading.Thread] = None
+_thread_v1: Optional[threading.Thread] = None
+
 _control_lock = threading.Lock()
-_signals_lock = threading.Lock()
-_active_signals: List[Dict[str, Any]] = []
-_scan_status: Dict[str, Any] = {
+_state_lock = threading.Lock()
+
+_div_signals: List[Dict[str, Any]] = []
+_v1_signals: List[Dict[str, Any]] = []
+
+_div_status: Dict[str, Any] = {
     "is_running": False,
-    "last_scan_pkt": "Stopped (Click 'Start Scan')",
+    "last_scan_pkt": "Stopped (Click 'Start Divergence')",
+    "scanned_pairs": 0,
+    "total_pairs": 0,
+    "total_signals": 0,
+    "market": MARKET_TYPE,
+}
+
+_v1_status: Dict[str, Any] = {
+    "is_running": False,
+    "last_scan_pkt": "Stopped (Click 'Start Scanner V1')",
     "scanned_pairs": 0,
     "total_pairs": 0,
     "total_signals": 0,
@@ -63,6 +79,40 @@ def calculate_rsi(series: pd.Series, period: int = 14) -> pd.Series:
     rs = avg_gain / avg_loss.replace(0, np.nan)
     rsi = 100.0 - (100.0 / (1.0 + rs))
     return rsi.fillna(50.0)
+
+
+def calculate_smoothed_heikin_ashi(df: pd.DataFrame, smooth_len: int = 6) -> pd.DataFrame:
+    s_open = df["open"].ewm(span=smooth_len, adjust=False).mean()
+    s_high = df["high"].ewm(span=smooth_len, adjust=False).mean()
+    s_low = df["low"].ewm(span=smooth_len, adjust=False).mean()
+    s_close = df["close"].ewm(span=smooth_len, adjust=False).mean()
+
+    ha_close = (s_open + s_high + s_low + s_close) / 4.0
+
+    o_arr = s_open.to_numpy(dtype=float)
+    c_arr = ha_close.to_numpy(dtype=float)
+    n = len(df)
+    ha_open = np.zeros(n, dtype=float)
+    if n > 0:
+        ha_open[0] = (o_arr[0] + c_arr[0]) / 2.0
+        for i in range(1, n):
+            ha_open[i] = (ha_open[i - 1] + c_arr[i - 1]) / 2.0
+
+    ha_open_s = pd.Series(ha_open, index=df.index)
+    ha_close_s = pd.Series(c_arr, index=df.index)
+    ha_high_s = pd.concat([s_high, ha_open_s, ha_close_s], axis=1).max(axis=1)
+    ha_low_s = pd.concat([s_low, ha_open_s, ha_close_s], axis=1).min(axis=1)
+
+    return pd.DataFrame(
+        {
+            "ha_open": ha_open_s,
+            "ha_high": ha_high_s,
+            "ha_low": ha_low_s,
+            "ha_close": ha_close_s,
+            "is_green": ha_close_s > ha_open_s,
+        },
+        index=df.index,
+    )
 
 
 def fetch_klines(
@@ -208,7 +258,7 @@ def _find_1h_divergence(
     ):
         return None
 
-    # 4. Bounce Confirmation: Live candle closed candle se upar ho
+    # 4. Bounce Confirmation
     if closes[live_idx] <= closes[curr_idx] or (live_rsi_1h - curr_rsi) < 1.2:
         return None
 
@@ -259,7 +309,7 @@ def _find_1h_divergence(
 
         bar_diff = int(curr_idx - prev_idx)
 
-        # CASE A: REGULAR BULLISH (Price Lower Low | RSI Higher Low)
+        # CASE A: REGULAR BULLISH
         price_drop_pct = (prev_low - curr_low) / prev_low
         rsi_gain = curr_rsi - prev_rsi
         clean_price_reg = np.min(between_lows) > curr_low
@@ -279,7 +329,7 @@ def _find_1h_divergence(
                 "candles": bar_diff,
             }
 
-        # CASE B: HIDDEN BULLISH (Uptrend above EMA 200, 1H RSI <= 40.0)
+        # CASE B: HIDDEN BULLISH
         if is_uptrend and (30.0 <= curr_rsi <= rsi_max):
             price_higher_pct = (curr_low - prev_low) / prev_low
             rsi_drop = prev_rsi - curr_rsi
@@ -303,8 +353,81 @@ def _find_1h_divergence(
     return None
 
 
-def _scan_one_symbol(symbol: str, base_url: str) -> Optional[Dict[str, Any]]:
-    if _stop_event.is_set() or not symbol.endswith("USDT"):
+def _find_scanner_v1(
+    df_1d: pd.DataFrame,
+    df_1h: pd.DataFrame,
+    df_30m: pd.DataFrame,
+) -> Optional[Dict[str, Any]]:
+    if df_1d is None or df_1d.empty or len(df_1d) < 60:
+        return None
+    if df_1h is None or df_1h.empty or len(df_1h) < 60:
+        return None
+    if df_30m is None or df_30m.empty or len(df_30m) < 25:
+        return None
+
+    ema_1d_50 = df_1d["close"].ewm(span=50, adjust=False).mean()
+    close_1d = float(df_1d["close"].iloc[-1])
+    ema50_1d_now = float(ema_1d_50.iloc[-1])
+    ema50_1d_prev = float(ema_1d_50.iloc[-2])
+
+    # 1. 1D Trend UP
+    if not (close_1d > ema50_1d_now and ema50_1d_now >= ema50_1d_prev):
+        return None
+
+    ema_1h_50 = df_1h["close"].ewm(span=50, adjust=False).mean()
+    close_1h = float(df_1h["close"].iloc[-1])
+    ema50_1h_now = float(ema_1h_50.iloc[-1])
+
+    # 2. 1H Trend UP
+    if not (close_1h > ema50_1h_now):
+        return None
+
+    rsi_1h_s = calculate_rsi(df_1h["close"], 14)
+    rsi_1h_now = float(rsi_1h_s.iloc[-1])
+    rsi_1h_prev = float(rsi_1h_s.iloc[-2])
+
+    # 3. 1H RSI between 54.0 and 56.0
+    if not (54.0 <= rsi_1h_now <= 56.0):
+        return None
+
+    ha_1h = calculate_smoothed_heikin_ashi(df_1h, smooth_len=6)
+    ha_1h_green = bool(ha_1h["is_green"].iloc[-1])
+
+    # 4. 1H Smoothed Heikin Ashi GREEN
+    if not ha_1h_green:
+        return None
+
+    rsi_30m_s = calculate_rsi(df_30m["close"], 14)
+    rsi_30m_now = float(rsi_30m_s.iloc[-1])
+    ha_30m = calculate_smoothed_heikin_ashi(df_30m, smooth_len=6)
+    ha_30m_green = bool(ha_30m["is_green"].iloc[-1])
+
+    if np.isnan(rsi_1h_now) or np.isnan(rsi_30m_now):
+        return None
+
+    # 5. 30m RSI > 1H RSI and 30m Smoothed Heikin Ashi GREEN
+    if not (rsi_30m_now > rsi_1h_now and ha_30m_green):
+        return None
+
+    low_prev_1h = float(df_1h["low"].iloc[-2])
+    low_now_1h = float(df_1h["low"].iloc[-1])
+
+    return {
+        "type": "SCANNER_V1",
+        "timeframe": "60",
+        "price": f"{close_1h:.8f}".rstrip("0").rstrip("."),
+        "rsi_now": f"{rsi_1h_now:.1f}",
+        "rsi_bottom": f"{rsi_1h_now:.1f}",
+        "rsi_prev": f"{rsi_1h_prev:.1f}",
+        "rsi_30m": f"{rsi_30m_now:.1f}",
+        "low_now": f"{low_now_1h:.8f}".rstrip("0").rstrip("."),
+        "low_prev": f"{low_prev_1h:.8f}".rstrip("0").rstrip("."),
+        "candles": 1,
+    }
+
+
+def _scan_div_one_symbol(symbol: str, base_url: str) -> Optional[Dict[str, Any]]:
+    if _stop_div.is_set() or not symbol.endswith("USDT"):
         return None
     session = requests.Session()
     session.headers.update({"User-Agent": "FreedomWithAhmiiScanner/1.0"})
@@ -314,7 +437,6 @@ def _scan_one_symbol(symbol: str, base_url: str) -> Optional[Dict[str, Any]]:
         sig = _find_1h_divergence(df_1h, df_30m)
         if not sig:
             return None
-
         now_dt = datetime.now(timezone.utc)
         sig["symbol"] = symbol
         sig["market"] = MARKET_TYPE
@@ -327,106 +449,242 @@ def _scan_one_symbol(symbol: str, base_url: str) -> Optional[Dict[str, Any]]:
         session.close()
 
 
-def _scanner_loop() -> None:
+def _scan_v1_one_symbol(symbol: str, base_url: str) -> Optional[Dict[str, Any]]:
+    if _stop_v1.is_set() or not symbol.endswith("USDT"):
+        return None
+    session = requests.Session()
+    session.headers.update({"User-Agent": "FreedomWithAhmiiScanner/1.0"})
+    try:
+        df_1d = fetch_klines(session, symbol, "1d", base_url, limit=100)
+        df_1h = fetch_klines(session, symbol, "1h", base_url, limit=120)
+        df_30m = fetch_klines(session, symbol, "30m", base_url, limit=60)
+        sig = _find_scanner_v1(df_1d, df_1h, df_30m)
+        if not sig:
+            return None
+        now_dt = datetime.now(timezone.utc)
+        sig["symbol"] = symbol
+        sig["market"] = MARKET_TYPE
+        sig["detected_at"] = format_pkt_time(now_dt)
+        sig["created_ts"] = now_dt.timestamp()
+        return sig
+    except Exception:
+        return None
+    finally:
+        session.close()
+
+
+def _div_loop() -> None:
     setup_session = requests.Session()
     setup_session.headers.update({"User-Agent": "FreedomWithAhmiiScanner/1.0"})
 
-    while not _stop_event.is_set():
+    while not _stop_div.is_set():
         try:
             symbols = get_all_spot_usdt_symbols(setup_session, BASE_URL)
-            with _signals_lock:
-                _scan_status["total_pairs"] = len(symbols)
-                _scan_status["scanned_pairs"] = 0
-                _scan_status["last_scan_pkt"] = f"Scanning all {len(symbols)} Spot USDT pairs..."
+            with _state_lock:
+                _div_status["total_pairs"] = len(symbols)
+                _div_status["scanned_pairs"] = 0
+                _div_status["last_scan_pkt"] = f"Scanning {len(symbols)} Spot USDT pairs..."
 
             found: List[Dict[str, Any]] = []
             completed_count = 0
 
             with ThreadPoolExecutor(max_workers=SCAN_WORKERS) as executor:
                 futures = {
-                    executor.submit(_scan_one_symbol, sym, BASE_URL): sym
+                    executor.submit(_scan_div_one_symbol, sym, BASE_URL): sym
                     for sym in symbols
                 }
                 for fut in as_completed(futures):
-                    if _stop_event.is_set():
+                    if _stop_div.is_set():
                         break
                     res = fut.result()
                     if res:
                         found.append(res)
                     completed_count += 1
                     if completed_count % 10 == 0 or completed_count == len(symbols):
-                        with _signals_lock:
-                            _scan_status["scanned_pairs"] = completed_count
-                            _scan_status["total_signals"] = len(found)
+                        with _state_lock:
+                            _div_status["scanned_pairs"] = completed_count
+                            _div_status["total_signals"] = len(found)
                     time.sleep(0.02)
 
-            if not _stop_event.is_set():
+            if not _stop_div.is_set():
                 now_pkt = format_pkt_time(datetime.now(timezone.utc))
-                with _signals_lock:
-                    _active_signals.clear()
-                    _active_signals.extend(found)
-                    _scan_status["last_scan_pkt"] = f"Cycle done ({now_pkt}) — restarting..."
-                    _scan_status["scanned_pairs"] = len(symbols)
-                    _scan_status["total_pairs"] = len(symbols)
-                    _scan_status["total_signals"] = len(found)
+                with _state_lock:
+                    _div_signals.clear()
+                    _div_signals.extend(found)
+                    _div_status["last_scan_pkt"] = f"Cycle done ({now_pkt}) — restarting..."
+                    _div_status["scanned_pairs"] = len(symbols)
+                    _div_status["total_pairs"] = len(symbols)
+                    _div_status["total_signals"] = len(found)
 
         except Exception as exc:
-            with _signals_lock:
-                _scan_status["last_scan_pkt"] = f"Error: {exc}"
+            with _state_lock:
+                _div_status["last_scan_pkt"] = f"Error: {exc}"
 
         if SCAN_INTERVAL_SEC > 0:
-            _stop_event.wait(SCAN_INTERVAL_SEC)
+            _stop_div.wait(SCAN_INTERVAL_SEC)
 
     setup_session.close()
-    with _signals_lock:
-        _scan_status["is_running"] = False
-        _scan_status["last_scan_pkt"] = "Stopped"
+    with _state_lock:
+        _div_status["is_running"] = False
+        _div_status["last_scan_pkt"] = "Stopped"
+
+
+def _v1_loop() -> None:
+    setup_session = requests.Session()
+    setup_session.headers.update({"User-Agent": "FreedomWithAhmiiScanner/1.0"})
+
+    while not _stop_v1.is_set():
+        try:
+            symbols = get_all_spot_usdt_symbols(setup_session, BASE_URL)
+            with _state_lock:
+                _v1_status["total_pairs"] = len(symbols)
+                _v1_status["scanned_pairs"] = 0
+                _v1_status["last_scan_pkt"] = f"Scanning {len(symbols)} Spot USDT pairs..."
+
+            found: List[Dict[str, Any]] = []
+            completed_count = 0
+
+            with ThreadPoolExecutor(max_workers=SCAN_WORKERS) as executor:
+                futures = {
+                    executor.submit(_scan_v1_one_symbol, sym, BASE_URL): sym
+                    for sym in symbols
+                }
+                for fut in as_completed(futures):
+                    if _stop_v1.is_set():
+                        break
+                    res = fut.result()
+                    if res:
+                        found.append(res)
+                    completed_count += 1
+                    if completed_count % 10 == 0 or completed_count == len(symbols):
+                        with _state_lock:
+                            _v1_status["scanned_pairs"] = completed_count
+                            _v1_status["total_signals"] = len(found)
+                    time.sleep(0.02)
+
+            if not _stop_v1.is_set():
+                now_pkt = format_pkt_time(datetime.now(timezone.utc))
+                with _state_lock:
+                    _v1_signals.clear()
+                    _v1_signals.extend(found)
+                    _v1_status["last_scan_pkt"] = f"Cycle done ({now_pkt}) — restarting..."
+                    _v1_status["scanned_pairs"] = len(symbols)
+                    _v1_status["total_pairs"] = len(symbols)
+                    _v1_status["total_signals"] = len(found)
+
+        except Exception as exc:
+            with _state_lock:
+                _v1_status["last_scan_pkt"] = f"Error: {exc}"
+
+        if SCAN_INTERVAL_SEC > 0:
+            _stop_v1.wait(SCAN_INTERVAL_SEC)
+
+    setup_session.close()
+    with _state_lock:
+        _v1_status["is_running"] = False
+        _v1_status["last_scan_pkt"] = "Stopped"
 
 
 @app.on_event("shutdown")
 def on_shutdown() -> None:
-    _stop_event.set()
+    _stop_div.set()
+    _stop_v1.set()
 
 
-@app.post("/api/scan/start")
-def start_scan() -> JSONResponse:
-    global _scanner_thread
+# ---- Divergence Scanner Controls ----
+@app.post("/api/div/start")
+def start_div() -> JSONResponse:
+    global _thread_div
     with _control_lock:
-        if _scanner_thread is not None and _scanner_thread.is_alive():
-            return JSONResponse({"ok": True, "message": "Scanner already running"})
-        _stop_event.clear()
-        with _signals_lock:
-            _scan_status["is_running"] = True
-            _scan_status["scanned_pairs"] = 0
-            _scan_status["total_pairs"] = 0
-            _scan_status["last_scan_pkt"] = "Starting full Spot USDT scan..."
-        _scanner_thread = threading.Thread(target=_scanner_loop, daemon=True)
-        _scanner_thread.start()
-    return JSONResponse({"ok": True, "message": "Scanner started"})
+        if _thread_div is not None and _thread_div.is_alive():
+            return JSONResponse({"ok": True, "message": "Divergence scanner already running"})
+        _stop_div.clear()
+        with _state_lock:
+            _div_status["is_running"] = True
+            _div_status["scanned_pairs"] = 0
+            _div_status["total_pairs"] = 0
+            _div_status["last_scan_pkt"] = "Starting Divergence scan..."
+        _thread_div = threading.Thread(target=_div_loop, daemon=True)
+        _thread_div.start()
+    return JSONResponse({"ok": True, "message": "Divergence scanner started"})
+
+
+@app.post("/api/div/stop")
+def stop_div() -> JSONResponse:
+    with _control_lock:
+        _stop_div.set()
+        with _state_lock:
+            _div_status["is_running"] = False
+            _div_status["last_scan_pkt"] = "Stopping..."
+    return JSONResponse({"ok": True, "message": "Divergence scanner stopped"})
+
+
+# ---- Scanner V1 Controls ----
+@app.post("/api/v1/start")
+def start_v1() -> JSONResponse:
+    global _thread_v1
+    with _control_lock:
+        if _thread_v1 is not None and _thread_v1.is_alive():
+            return JSONResponse({"ok": True, "message": "Scanner V1 already running"})
+        _stop_v1.clear()
+        with _state_lock:
+            _v1_status["is_running"] = True
+            _v1_status["scanned_pairs"] = 0
+            _v1_status["total_pairs"] = 0
+            _v1_status["last_scan_pkt"] = "Starting Scanner V1..."
+        _thread_v1 = threading.Thread(target=_v1_loop, daemon=True)
+        _thread_v1.start()
+    return JSONResponse({"ok": True, "message": "Scanner V1 started"})
+
+
+@app.post("/api/v1/stop")
+def stop_v1() -> JSONResponse:
+    with _control_lock:
+        _stop_v1.set()
+        with _state_lock:
+            _v1_status["is_running"] = False
+            _v1_status["last_scan_pkt"] = "Stopping..."
+    return JSONResponse({"ok": True, "message": "Scanner V1 stopped"})
+
+
+# Backward-compatible endpoints
+@app.post("/api/scan/start")
+def start_all_compat() -> JSONResponse:
+    start_div()
+    start_v1()
+    return JSONResponse({"ok": True, "message": "Both scanners started"})
 
 
 @app.post("/api/scan/stop")
-def stop_scan() -> JSONResponse:
-    with _control_lock:
-        _stop_event.set()
-        with _signals_lock:
-            _scan_status["is_running"] = False
-            _scan_status["last_scan_pkt"] = "Stopping..."
-    return JSONResponse({"ok": True, "message": "Scanner stopped"})
+def stop_all_compat() -> JSONResponse:
+    stop_div()
+    stop_v1()
+    return JSONResponse({"ok": True, "message": "Both scanners stopped"})
 
 
 @app.get("/health")
 def health() -> Dict[str, Any]:
-    return {"ok": True, "status": _scan_status}
+    with _state_lock:
+        return {
+            "ok": True,
+            "divergence": dict(_div_status),
+            "v1": dict(_v1_status),
+        }
 
 
 @app.get("/api/signals")
 def api_signals() -> JSONResponse:
-    with _signals_lock:
+    with _state_lock:
         return JSONResponse(
             content={
-                "status": _scan_status,
-                "signals": list(_active_signals),
+                "divergence": {
+                    "status": dict(_div_status),
+                    "signals": list(_div_signals),
+                },
+                "v1": {
+                    "status": dict(_v1_status),
+                    "signals": list(_v1_signals),
+                },
             }
         )
 
@@ -438,114 +696,175 @@ def dashboard() -> str:
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Freedom With Ahmii — Live Bullish Divergence Scanner</title>
+  <title>Freedom With Ahmii — Dual Spot USDT Scanners</title>
   <style>
-    body { font-family: system-ui, -apple-system, sans-serif; background: #0b0f19; color: #e5e7eb; margin: 0; padding: 20px; }
-    .wrap { max-width: 1160px; margin: 0 auto; }
-    .header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 16px; }
-    h1 { font-size: 1.35rem; margin: 0; color: #38bdf8; }
-    .controls { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
-    button { border: none; padding: 10px 18px; border-radius: 8px; font-weight: 700; cursor: pointer; font-size: 0.9rem; transition: 0.2s; }
+    body { font-family: system-ui, -apple-system, sans-serif; background: #0b0f19; color: #e5e7eb; margin: 0; padding: 18px; }
+    .wrap { max-width: 1200px; margin: 0 auto; display: flex; flex-direction: column; gap: 24px; }
+    .box { background: #111827; border: 1px solid #1f2937; border-radius: 12px; padding: 16px; }
+    .box-header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 12px; }
+    h2 { font-size: 1.15rem; margin: 0; }
+    .title-div { color: #38bdf8; }
+    .title-v1 { color: #fbbf24; }
+    .controls { display: flex; gap: 8px; align-items: center; }
+    button { border: none; padding: 8px 15px; border-radius: 8px; font-weight: 700; cursor: pointer; font-size: 0.85rem; transition: 0.2s; }
     .btn-start { background: #10b981; color: #052e16; }
     .btn-start:hover { background: #34d399; }
-    .btn-start:disabled { background: #064e3b; color: #6ee7b7; opacity: 0.6; cursor: not-allowed; }
+    .btn-start:disabled { background: #064e3b; color: #6ee7b7; opacity: 0.55; cursor: not-allowed; }
     .btn-stop { background: #ef4444; color: #fff; }
     .btn-stop:hover { background: #f87171; }
-    .btn-stop:disabled { background: #7f1d1d; opacity: 0.5; cursor: not-allowed; }
-    .meta { font-size: 0.85rem; color: #9ca3af; background: #111827; padding: 10px 14px; border-radius: 8px; border: 1px solid #1f2937; margin-bottom: 16px; }
-    table { width: 100%; border-collapse: collapse; background: #111827; border-radius: 10px; overflow: hidden; }
-    th, td { padding: 12px 14px; text-align: left; border-bottom: 1px solid #1f2937; font-size: 0.9rem; }
+    .btn-stop:disabled { background: #7f1d1d; opacity: 0.45; cursor: not-allowed; }
+    .meta { font-size: 0.82rem; color: #9ca3af; background: #0b0f19; padding: 8px 12px; border-radius: 8px; border: 1px solid #1f2937; margin-bottom: 12px; }
+    table { width: 100%; border-collapse: collapse; background: #0b0f19; border-radius: 8px; overflow: hidden; }
+    th, td { padding: 10px 12px; text-align: left; border-bottom: 1px solid #1f2937; font-size: 0.86rem; }
     th { background: #1f2937; color: #93c5fd; font-weight: 600; }
-    .badge { padding: 4px 8px; border-radius: 6px; font-size: 0.78rem; font-weight: 700; }
+    .badge { padding: 3px 7px; border-radius: 6px; font-size: 0.75rem; font-weight: 700; }
     .reg { background: #064e3b; color: #6ee7b7; }
     .hid { background: #1e3a8a; color: #93c5fd; }
-    .candles-pill { background: #1f2937; color: #fbbf24; padding: 3px 8px; border-radius: 6px; font-weight: 600; font-size: 0.82rem; }
+    .v1 { background: #78350f; color: #fde68a; }
+    .candles-pill { background: #1f2937; color: #fbbf24; padding: 2px 7px; border-radius: 6px; font-weight: 600; font-size: 0.78rem; }
     .sym-link { color: #f8fafc; text-decoration: none; font-weight: 700; }
     .sym-link:hover { color: #38bdf8; text-decoration: underline; }
-    .empty { text-align: center; padding: 36px; color: #9ca3af; }
+    .empty { text-align: center; padding: 26px; color: #9ca3af; }
   </style>
 </head>
 <body>
   <div class="wrap">
-    <div class="header">
-      <h1>1H Bullish Divergence (All Spot USDT &bull; 1H RSI &le; 40 &amp; 30m RSI &gt; 1H RSI)</h1>
-      <div class="controls">
-        <button id="btnStart" class="btn-start" onclick="controlScan('start')">Start Scan</button>
-        <button id="btnStop" class="btn-stop" onclick="controlScan('stop')" disabled>Stop Scan</button>
+    <!-- DABBA 1: 1H BULLISH DIVERGENCE -->
+    <div class="box">
+      <div class="box-header">
+        <h2 class="title-div">Dabba 1: 1H Bullish Divergence (1H RSI &le; 40 &amp; 30m RSI &gt; 1H RSI)</h2>
+        <div class="controls">
+          <button id="btnDivStart" class="btn-start" onclick="controlBox('div', 'start')">Start Divergence</button>
+          <button id="btnDivStop" class="btn-stop" onclick="controlBox('div', 'stop')" disabled>Stop Divergence</button>
+        </div>
       </div>
+      <div class="meta" id="divStatus">Loading Divergence scanner status...</div>
+      <table>
+        <thead>
+          <tr>
+            <th>Symbol</th>
+            <th>Type</th>
+            <th>Price</th>
+            <th>1H RSI (Prev &rarr; Now)</th>
+            <th>30m RSI</th>
+            <th>Lows (Prev &rarr; Now)</th>
+            <th>Candles</th>
+            <th>Detected (PKT)</th>
+          </tr>
+        </thead>
+        <tbody id="divRows">
+          <tr><td colspan="8" class="empty">Click "Start Divergence" to scan all Spot USDT coins.</td></tr>
+        </tbody>
+      </table>
     </div>
-    <div class="meta" id="status">Loading scanner status...</div>
-    <table>
-      <thead>
-        <tr>
-          <th>Symbol</th>
-          <th>Type</th>
-          <th>Price</th>
-          <th>1H RSI (Prev &rarr; Now)</th>
-          <th>30m RSI</th>
-          <th>Lows (Prev &rarr; Now)</th>
-          <th>Candles</th>
-          <th>Detected (PKT)</th>
-        </tr>
-      </thead>
-      <tbody id="rows">
-        <tr><td colspan="8" class="empty">Click "Start Scan" button above to begin scanning all Spot USDT coins.</td></tr>
-      </tbody>
-    </table>
+
+    <!-- DABBA 2: SCANNER V1 -->
+    <div class="box">
+      <div class="box-header">
+        <h2 class="title-v1">Dabba 2: SCANNER V1 (1D &amp; 1H Trend UP &bull; 1H &amp; 30m Smoothed HA Green &bull; 1H RSI 54–56 &bull; 30m RSI &gt; 1H RSI)</h2>
+        <div class="controls">
+          <button id="btnV1Start" class="btn-start" onclick="controlBox('v1', 'start')">Start Scanner V1</button>
+          <button id="btnV1Stop" class="btn-stop" onclick="controlBox('v1', 'stop')" disabled>Stop Scanner V1</button>
+        </div>
+      </div>
+      <div class="meta" id="v1Status">Loading Scanner V1 status...</div>
+      <table>
+        <thead>
+          <tr>
+            <th>Symbol</th>
+            <th>Type</th>
+            <th>Price</th>
+            <th>1H RSI (Prev &rarr; Now)</th>
+            <th>30m RSI</th>
+            <th>Lows (Prev &rarr; Now)</th>
+            <th>Candles</th>
+            <th>Detected (PKT)</th>
+          </tr>
+        </thead>
+        <tbody id="v1Rows">
+          <tr><td colspan="8" class="empty">Click "Start Scanner V1" to scan all Spot USDT coins.</td></tr>
+        </tbody>
+      </table>
+    </div>
   </div>
+
   <script>
-    async function controlScan(action) {
-      document.getElementById('btnStart').disabled = true;
-      document.getElementById('btnStop').disabled = true;
+    async function controlBox(boxKey, action) {
+      document.getElementById('btnDivStart').disabled = true;
+      document.getElementById('btnDivStop').disabled = true;
+      document.getElementById('btnV1Start').disabled = true;
+      document.getElementById('btnV1Stop').disabled = true;
       try {
-        await fetch('/api/scan/' + action, { method: 'POST' });
-        await loadSignals();
+        await fetch(`/api/${boxKey}/${action}`, { method: 'POST' });
+        await loadAll();
       } catch (e) {
         alert('Action failed: ' + e);
       }
     }
 
-    async function loadSignals() {
+    function renderSection(sec, stEl, rowsEl, startBtn, stopBtn, emptyRunningMsg, emptyStoppedMsg) {
+      const st = (sec && sec.status) || {};
+      const signals = (sec && sec.signals) || [];
+      const running = Boolean(st.is_running);
+
+      startBtn.disabled = running;
+      stopBtn.disabled = !running;
+
+      const pairText = st.total_pairs ? `${st.scanned_pairs || 0}/${st.total_pairs}` : `${st.scanned_pairs || 0}`;
+      stEl.textContent =
+        `Status: ${running ? 'RUNNING (Continuous)' : 'STOPPED'} | Market: ${st.market || 'SPOT'} | Pairs: ${pairText} | Signals: ${st.total_signals || 0} | Info: ${st.last_scan_pkt || ''}`;
+
+      if (!signals.length) {
+        rowsEl.innerHTML = `<tr><td colspan="8" class="empty">${running ? emptyRunningMsg : emptyStoppedMsg}</td></tr>`;
+        return;
+      }
+
+      rowsEl.innerHTML = signals.map(s => {
+        const cls = s.type === 'SCANNER_V1' ? 'v1' : (s.type === 'HIDDEN_BULLISH' ? 'hid' : 'reg');
+        const chartUrl = `https://gocharting.com/terminal?ticker=BINANCE:${s.symbol}`;
+        return `<tr>
+          <td><a class="sym-link" href="${chartUrl}" target="_blank" rel="noopener">${s.symbol} &#8599;</a></td>
+          <td><span class="badge ${cls}">${s.type}</span></td>
+          <td>$${s.price}</td>
+          <td>${s.rsi_prev} &rarr; <strong>${s.rsi_now}</strong></td>
+          <td><strong>${s.rsi_30m}</strong></td>
+          <td>${s.low_prev} &rarr; ${s.low_now}</td>
+          <td><span class="candles-pill">${s.candles} candles</span></td>
+          <td>${s.detected_at}</td>
+        </tr>`;
+      }).join('');
+    }
+
+    async function loadAll() {
       try {
         const res = await fetch('/api/signals');
         const data = await res.json();
-        const st = data.status || {};
-        const running = Boolean(st.is_running);
-
-        document.getElementById('btnStart').disabled = running;
-        document.getElementById('btnStop').disabled = !running;
-
-        const pairText = st.total_pairs ? `${st.scanned_pairs || 0}/${st.total_pairs}` : `${st.scanned_pairs || 0}`;
-        document.getElementById('status').textContent =
-          `Status: ${running ? 'RUNNING (Continuous)' : 'STOPPED'} | Market: ${st.market || 'SPOT'} | Pairs: ${pairText} | Signals: ${st.total_signals || 0} | Info: ${st.last_scan_pkt || ''}`;
-
-        const rows = document.getElementById('rows');
-        if (!data.signals || data.signals.length === 0) {
-          rows.innerHTML = running
-            ? '<tr><td colspan="8" class="empty">Scanning all Binance Spot USDT coins (1H RSI &le; 40)... (Auto-refreshing every 5s)</td></tr>'
-            : '<tr><td colspan="8" class="empty">Scanner stopped. Click "Start Scan" to start scanning.</td></tr>';
-          return;
-        }
-        rows.innerHTML = data.signals.map(s => {
-          const cls = s.type === 'HIDDEN_BULLISH' ? 'hid' : 'reg';
-          const chartUrl = `https://gocharting.com/terminal?ticker=BINANCE:${s.symbol}`;
-          return `<tr>
-            <td><a class="sym-link" href="${chartUrl}" target="_blank" rel="noopener">${s.symbol} &#8599;</a></td>
-            <td><span class="badge ${cls}">${s.type}</span></td>
-            <td>$${s.price}</td>
-            <td>${s.rsi_prev} &rarr; <strong>${s.rsi_now}</strong></td>
-            <td><strong>${s.rsi_30m}</strong></td>
-            <td>${s.low_prev} &rarr; ${s.low_now}</td>
-            <td><span class="candles-pill">${s.candles} candles</span></td>
-            <td>${s.detected_at}</td>
-          </tr>`;
-        }).join('');
+        renderSection(
+          data.divergence,
+          document.getElementById('divStatus'),
+          document.getElementById('divRows'),
+          document.getElementById('btnDivStart'),
+          document.getElementById('btnDivStop'),
+          'Scanning all Spot USDT coins for 1H Bullish Divergence... (Auto-refreshing every 5s)',
+          'Divergence scanner stopped. Click "Start Divergence" to start.'
+        );
+        renderSection(
+          data.v1,
+          document.getElementById('v1Status'),
+          document.getElementById('v1Rows'),
+          document.getElementById('btnV1Start'),
+          document.getElementById('btnV1Stop'),
+          'Scanning all Spot USDT coins for SCANNER V1... (Auto-refreshing every 5s)',
+          'Scanner V1 stopped. Click "Start Scanner V1" to start.'
+        );
       } catch (e) {
-        document.getElementById('status').textContent = 'Connection error, retrying...';
+        document.getElementById('divStatus').textContent = 'Connection error, retrying...';
+        document.getElementById('v1Status').textContent = 'Connection error, retrying...';
       }
     }
-    loadSignals();
-    setInterval(loadSignals, 5000);
+
+    loadAll();
+    setInterval(loadAll, 5000);
   </script>
 </body>
 </html>"""
