@@ -44,8 +44,10 @@ _thread_v1: Optional[threading.Thread] = None
 _control_lock = threading.Lock()
 _state_lock = threading.Lock()
 
-_div_signals: List[Dict[str, Any]] = []
-_v1_signals: List[Dict[str, Any]] = []
+# Stored by unique key (e.g. "BTCUSDT:REGULAR_BULLISH" or "BTCUSDT:SCANNER_V1")
+# so signals stay visible until user explicitly clicks Clear.
+_div_signals_map: Dict[str, Dict[str, Any]] = {}
+_v1_signals_map: Dict[str, Dict[str, Any]] = {}
 
 _div_status: Dict[str, Any] = {
     "is_running": False,
@@ -320,7 +322,7 @@ def _find_1h_divergence(
     if rsi_30m_val <= live_rsi_1h:
         return None
 
-    # 4. Current candle low se upar bounce kar rahi ho (green ya wick rejection)
+    # 4. Current candle low se upar bounce kar rahi ho
     if not (closes[live_idx] > lows[live_idx] and highs[live_idx] >= closes[live_idx]):
         return None
 
@@ -526,7 +528,6 @@ def _div_loop() -> None:
                 _div_status["scanned_pairs"] = 0
                 _div_status["last_scan_pkt"] = f"Scanning {len(symbols)} Spot USDT pairs..."
 
-            found: List[Dict[str, Any]] = []
             completed_count = 0
 
             with ThreadPoolExecutor(max_workers=SCAN_WORKERS) as executor:
@@ -539,23 +540,24 @@ def _div_loop() -> None:
                         break
                     res = fut.result()
                     if res:
-                        found.append(res)
+                        key = f"{res['symbol']}:{res['type']}"
+                        with _state_lock:
+                            _div_signals_map[key] = res
+                            _div_status["total_signals"] = len(_div_signals_map)
                     completed_count += 1
                     if completed_count % 10 == 0 or completed_count == len(symbols):
                         with _state_lock:
                             _div_status["scanned_pairs"] = completed_count
-                            _div_status["total_signals"] = len(found)
+                            _div_status["total_signals"] = len(_div_signals_map)
                     time.sleep(0.02)
 
             if not _stop_div.is_set():
                 now_pkt = format_pkt_time(datetime.now(timezone.utc))
                 with _state_lock:
-                    _div_signals.clear()
-                    _div_signals.extend(found)
                     _div_status["last_scan_pkt"] = f"Cycle done ({now_pkt}) — restarting..."
                     _div_status["scanned_pairs"] = len(symbols)
                     _div_status["total_pairs"] = len(symbols)
-                    _div_status["total_signals"] = len(found)
+                    _div_status["total_signals"] = len(_div_signals_map)
 
         except Exception as exc:
             with _state_lock:
@@ -582,7 +584,6 @@ def _v1_loop() -> None:
                 _v1_status["scanned_pairs"] = 0
                 _v1_status["last_scan_pkt"] = f"Scanning {len(symbols)} Spot USDT pairs..."
 
-            found: List[Dict[str, Any]] = []
             completed_count = 0
 
             with ThreadPoolExecutor(max_workers=SCAN_WORKERS) as executor:
@@ -595,23 +596,24 @@ def _v1_loop() -> None:
                         break
                     res = fut.result()
                     if res:
-                        found.append(res)
+                        key = f"{res['symbol']}:{res['type']}"
+                        with _state_lock:
+                            _v1_signals_map[key] = res
+                            _v1_status["total_signals"] = len(_v1_signals_map)
                     completed_count += 1
                     if completed_count % 10 == 0 or completed_count == len(symbols):
                         with _state_lock:
                             _v1_status["scanned_pairs"] = completed_count
-                            _v1_status["total_signals"] = len(found)
+                            _v1_status["total_signals"] = len(_v1_signals_map)
                     time.sleep(0.02)
 
             if not _stop_v1.is_set():
                 now_pkt = format_pkt_time(datetime.now(timezone.utc))
                 with _state_lock:
-                    _v1_signals.clear()
-                    _v1_signals.extend(found)
                     _v1_status["last_scan_pkt"] = f"Cycle done ({now_pkt}) — restarting..."
                     _v1_status["scanned_pairs"] = len(symbols)
                     _v1_status["total_pairs"] = len(symbols)
-                    _v1_status["total_signals"] = len(found)
+                    _v1_status["total_signals"] = len(_v1_signals_map)
 
         except Exception as exc:
             with _state_lock:
@@ -632,6 +634,7 @@ def on_shutdown() -> None:
     _stop_v1.set()
 
 
+# ---- Divergence Scanner Controls ----
 @app.post("/api/div/start")
 def start_div() -> JSONResponse:
     global _thread_div
@@ -659,6 +662,15 @@ def stop_div() -> JSONResponse:
     return JSONResponse({"ok": True, "message": "Divergence scanner stopped"})
 
 
+@app.post("/api/div/clear")
+def clear_div() -> JSONResponse:
+    with _state_lock:
+        _div_signals_map.clear()
+        _div_status["total_signals"] = 0
+    return JSONResponse({"ok": True, "message": "Divergence signals cleared"})
+
+
+# ---- Scanner V1 Controls ----
 @app.post("/api/v1/start")
 def start_v1() -> JSONResponse:
     global _thread_v1
@@ -686,6 +698,15 @@ def stop_v1() -> JSONResponse:
     return JSONResponse({"ok": True, "message": "Scanner V1 stopped"})
 
 
+@app.post("/api/v1/clear")
+def clear_v1() -> JSONResponse:
+    with _state_lock:
+        _v1_signals_map.clear()
+        _v1_status["total_signals"] = 0
+    return JSONResponse({"ok": True, "message": "Scanner V1 signals cleared"})
+
+
+# Backward-compatible endpoints
 @app.post("/api/scan/start")
 def start_all_compat() -> JSONResponse:
     start_div()
@@ -713,15 +734,25 @@ def health() -> Dict[str, Any]:
 @app.get("/api/signals")
 def api_signals() -> JSONResponse:
     with _state_lock:
+        div_list = sorted(
+            _div_signals_map.values(),
+            key=lambda x: x.get("created_ts", 0.0),
+            reverse=True,
+        )
+        v1_list = sorted(
+            _v1_signals_map.values(),
+            key=lambda x: x.get("created_ts", 0.0),
+            reverse=True,
+        )
         return JSONResponse(
             content={
                 "divergence": {
                     "status": dict(_div_status),
-                    "signals": list(_div_signals),
+                    "signals": div_list,
                 },
                 "v1": {
                     "status": dict(_v1_status),
-                    "signals": list(_v1_signals),
+                    "signals": v1_list,
                 },
             }
         )
@@ -743,7 +774,7 @@ def dashboard() -> str:
     h2 { font-size: 1.15rem; margin: 0; }
     .title-div { color: #38bdf8; }
     .title-v1 { color: #fbbf24; }
-    .controls { display: flex; gap: 8px; align-items: center; }
+    .controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
     button { border: none; padding: 8px 15px; border-radius: 8px; font-weight: 700; cursor: pointer; font-size: 0.85rem; transition: 0.2s; }
     .btn-start { background: #10b981; color: #052e16; }
     .btn-start:hover { background: #34d399; }
@@ -751,6 +782,8 @@ def dashboard() -> str:
     .btn-stop { background: #ef4444; color: #fff; }
     .btn-stop:hover { background: #f87171; }
     .btn-stop:disabled { background: #7f1d1d; opacity: 0.45; cursor: not-allowed; }
+    .btn-clear { background: #374151; color: #f9fafb; }
+    .btn-clear:hover { background: #4b5563; }
     .meta { font-size: 0.82rem; color: #9ca3af; background: #0b0f19; padding: 8px 12px; border-radius: 8px; border: 1px solid #1f2937; margin-bottom: 12px; }
     table { width: 100%; border-collapse: collapse; background: #0b0f19; border-radius: 8px; overflow: hidden; }
     th, td { padding: 10px 12px; text-align: left; border-bottom: 1px solid #1f2937; font-size: 0.86rem; }
@@ -773,6 +806,7 @@ def dashboard() -> str:
         <div class="controls">
           <button id="btnDivStart" class="btn-start" onclick="controlBox('div', 'start')">Start Divergence</button>
           <button id="btnDivStop" class="btn-stop" onclick="controlBox('div', 'stop')" disabled>Stop Divergence</button>
+          <button id="btnDivClear" class="btn-clear" onclick="clearBox('div')">Clear Divergence</button>
         </div>
       </div>
       <div class="meta" id="divStatus">Loading Divergence scanner status...</div>
@@ -801,6 +835,7 @@ def dashboard() -> str:
         <div class="controls">
           <button id="btnV1Start" class="btn-start" onclick="controlBox('v1', 'start')">Start Scanner V1</button>
           <button id="btnV1Stop" class="btn-stop" onclick="controlBox('v1', 'stop')" disabled>Stop Scanner V1</button>
+          <button id="btnV1Clear" class="btn-clear" onclick="clearBox('v1')">Clear Scanner V1</button>
         </div>
       </div>
       <div class="meta" id="v1Status">Loading Scanner V1 status...</div>
@@ -835,6 +870,15 @@ def dashboard() -> str:
         await loadAll();
       } catch (e) {
         alert('Action failed: ' + e);
+      }
+    }
+
+    async function clearBox(boxKey) {
+      try {
+        await fetch(`/api/${boxKey}/clear`, { method: 'POST' });
+        await loadAll();
+      } catch (e) {
+        alert('Clear failed: ' + e);
       }
     }
 
