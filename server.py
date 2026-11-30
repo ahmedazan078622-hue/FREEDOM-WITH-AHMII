@@ -27,7 +27,7 @@ MIN_QUOTE_VOLUME = float(os.getenv("MIN_QUOTE_VOLUME", "0"))
 SCAN_WORKERS = int(os.getenv("SCAN_WORKERS", "10"))
 PKT_TZ = timezone(timedelta(hours=5))
 
-app = FastAPI(title="Freedom With Ahmii - Dual Scanner")
+app = FastAPI(title="Freedom With Ahmii - Dual Spot USDT Scanners")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -202,7 +202,7 @@ def _find_1h_divergence(
 ) -> Optional[Dict[str, Any]]:
     if df_1h is None or df_1h.empty or len(df_1h) < 210:
         return None
-    if df_30m is None or df_30m.empty or len(df_30m) < 20:
+    if df_30m is None or df_30m.empty or len(df_30m) < 25:
         return None
 
     rsi_1h_s = calculate_rsi(df_1h["close"], 14)
@@ -220,24 +220,35 @@ def _find_1h_divergence(
 
     live_rsi_1h = float(rsis[live_idx])
     prev_bar_rsi = float(rsis[prev_bar_idx])
-    rsi_30m_val = float(rsi_30m_s.iloc[-1])
 
-    if np.isnan(live_rsi_1h) or np.isnan(prev_bar_rsi) or np.isnan(rsi_30m_val):
+    rsi_30m_now = float(rsi_30m_s.iloc[-1])
+    rsi_30m_prev = float(rsi_30m_s.iloc[-2])
+
+    if (
+        np.isnan(live_rsi_1h)
+        or np.isnan(prev_bar_rsi)
+        or np.isnan(rsi_30m_now)
+        or np.isnan(rsi_30m_prev)
+    ):
         return None
 
     # 1. 1H RSI <= 40.0
     if not (rsi_min <= live_rsi_1h <= rsi_max):
         return None
 
-    # 2. RSI upar ja raha ho
+    # 2. 1H RSI upar ja raha ho
     if not (live_rsi_1h > prev_bar_rsi):
         return None
 
-    # 3. 30m RSI > 1H RSI
-    if rsi_30m_val <= live_rsi_1h:
+    # 3. 30m RSI > 1H RSI (aur 30m RSI upar move kar raha ho)
+    if not (
+        rsi_30m_now > live_rsi_1h
+        and rsi_30m_prev > prev_bar_rsi
+        and rsi_30m_now >= rsi_30m_prev
+    ):
         return None
 
-    # 4. Current candle low se upar bounce kar rahi ho
+    # 4. Current 1H candle low se upar bounce kar rahi ho
     if not (closes[live_idx] > lows[live_idx] and highs[live_idx] >= closes[live_idx]):
         return None
 
@@ -271,7 +282,7 @@ def _find_1h_divergence(
 
         bar_diff = int(live_idx - prev_idx)
 
-        # REGULAR BULLISH: Price Lower Low + Bounce Up | RSI Higher Low + Move Up
+        # REGULAR BULLISH on 1H: Price Lower Low + Bounce Up | 1H RSI Higher Low + Move Up
         price_drop_pct = (prev_low - curr_low) / prev_low
         rsi_gain = curr_rsi - prev_rsi
         clean_price_reg = float(np.min(between_lows)) > curr_low
@@ -285,13 +296,13 @@ def _find_1h_divergence(
                 "rsi_now": f"{live_rsi_1h:.1f}",
                 "rsi_bottom": f"{curr_rsi:.1f}",
                 "rsi_prev": f"{prev_rsi:.1f}",
-                "rsi_30m": f"{rsi_30m_val:.1f}",
+                "rsi_30m": f"{rsi_30m_now:.1f}",
                 "low_now": f"{curr_low:.8f}".rstrip("0").rstrip("."),
                 "low_prev": f"{prev_low:.8f}".rstrip("0").rstrip("."),
                 "candles": bar_diff,
             }
 
-        # HIDDEN BULLISH: Uptrend above EMA 200, 1H RSI <= 40.0
+        # HIDDEN BULLISH on 1H: Uptrend above EMA 200, 1H RSI <= 40.0
         if is_uptrend and (25.0 <= curr_rsi <= rsi_max):
             price_higher_pct = (curr_low - prev_low) / prev_low
             rsi_drop = prev_rsi - curr_rsi
@@ -306,7 +317,7 @@ def _find_1h_divergence(
                     "rsi_now": f"{live_rsi_1h:.1f}",
                     "rsi_bottom": f"{curr_rsi:.1f}",
                     "rsi_prev": f"{prev_rsi:.1f}",
-                    "rsi_30m": f"{rsi_30m_val:.1f}",
+                    "rsi_30m": f"{rsi_30m_now:.1f}",
                     "low_now": f"{curr_low:.8f}".rstrip("0").rstrip("."),
                     "low_prev": f"{prev_low:.8f}".rstrip("0").rstrip("."),
                     "candles": bar_diff,
@@ -389,7 +400,7 @@ def _scan_div_one_symbol(symbol: str, base_url: str) -> Optional[Dict[str, Any]]
     session.headers.update({"User-Agent": "FreedomWithAhmiiScanner/1.0"})
     try:
         df_1h = fetch_klines(session, symbol, "1h", base_url, limit=250)
-        df_30m = fetch_klines(session, symbol, "30m", base_url, limit=50)
+        df_30m = fetch_klines(session, symbol, "30m", base_url, limit=100)
         sig = _find_1h_divergence(df_1h, df_30m)
         if not sig:
             return None
@@ -413,7 +424,7 @@ def _scan_v1_one_symbol(symbol: str, base_url: str) -> Optional[Dict[str, Any]]:
     try:
         df_1d = fetch_klines(session, symbol, "1d", base_url, limit=100)
         df_1h = fetch_klines(session, symbol, "1h", base_url, limit=120)
-        df_30m = fetch_klines(session, symbol, "30m", base_url, limit=60)
+        df_30m = fetch_klines(session, symbol, "30m", base_url, limit=100)
         sig = _find_scanner_v1(df_1d, df_1h, df_30m)
         if not sig:
             return None
@@ -690,7 +701,7 @@ def dashboard() -> str:
   <div class="wrap">
     <div class="box">
       <div class="box-header">
-        <h2 class="title-div">Dabba 1: 1H Bullish Divergence (Wick Bounce + Price Up + RSI Up &bull; 1H RSI &le; 40 &amp; 30m RSI &gt; 1H RSI)</h2>
+        <h2 class="title-div">Dabba 1: 1H Bullish Divergence (1H RSI &le; 40 &bull; Strict 30m RSI &gt; 1H RSI &amp; Rising)</h2>
         <div class="controls">
           <button id="btnDivStart" class="btn-start" onclick="controlBox('div', 'start')">Start Divergence</button>
           <button id="btnDivStop" class="btn-stop" onclick="controlBox('div', 'stop')" disabled>Stop Divergence</button>
@@ -801,7 +812,7 @@ def dashboard() -> str:
           document.getElementById('divRows'),
           document.getElementById('btnDivStart'),
           document.getElementById('btnDivStop'),
-          'Scanning all Spot USDT coins for 1H Bullish Divergence... (Auto-refreshing every 5s)',
+          'Scanning all Spot USDT coins for 1H Bullish Divergence (Strict 30m RSI > 1H RSI)...',
           'Divergence scanner stopped. Click "Start Divergence" to start.'
         );
         renderSection(
@@ -810,7 +821,7 @@ def dashboard() -> str:
           document.getElementById('v1Rows'),
           document.getElementById('btnV1Start'),
           document.getElementById('btnV1Stop'),
-          'Scanning all Spot USDT coins for SCANNER V1... (Auto-refreshing every 5s)',
+          'Scanning all Spot USDT coins for SCANNER V1...',
           'Scanner V1 stopped. Click "Start Scanner V1" to start.'
         );
       } catch (e) {
