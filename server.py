@@ -19,10 +19,11 @@ BASE_URL = (
     if MARKET_TYPE == "FUTURES"
     else "https://data-api.binance.vision"
 )
-SCAN_INTERVAL_SEC = int(os.getenv("SCAN_INTERVAL_SEC", "0"))
+SCAN_INTERVAL_SEC = int(os.getenv("SCAN_INTERVAL_SEC", "5"))
 MAX_SYMBOLS = int(os.getenv("MAX_SYMBOLS", "0"))
 MIN_QUOTE_VOLUME = float(os.getenv("MIN_QUOTE_VOLUME", "0"))
-SCAN_WORKERS = int(os.getenv("SCAN_WORKERS", "10"))
+SCAN_WORKERS = int(os.getenv("SCAN_WORKERS", "4"))
+SYMBOL_CACHE_TTL_SEC = int(os.getenv("SYMBOL_CACHE_TTL_SEC", "900"))
 PKT_TZ = timezone(timedelta(hours=5))
 
 app = FastAPI(title="Freedom With Ahmii - Triple Spot USDT Scanners")
@@ -43,6 +44,10 @@ _thread_pa: Optional[threading.Thread] = None
 
 _control_lock = threading.Lock()
 _state_lock = threading.Lock()
+_symbol_cache_lock = threading.Lock()
+
+_cached_symbols: List[str] = []
+_cached_symbols_ts: float = 0.0
 
 _div_signals_map: Dict[str, Dict[str, Any]] = {}
 _v1_signals_map: Dict[str, Dict[str, Any]] = {}
@@ -137,7 +142,7 @@ def fetch_klines(
     resp = session.get(
         url,
         params={"symbol": symbol, "interval": interval, "limit": limit},
-        timeout=10,
+        timeout=12,
     )
     resp.raise_for_status()
     raw = resp.json()
@@ -155,6 +160,13 @@ def fetch_klines(
 
 
 def get_all_spot_usdt_symbols(session: requests.Session, base_url: str) -> List[str]:
+    global _cached_symbols, _cached_symbols_ts
+    now_ts = time.time()
+
+    with _symbol_cache_lock:
+        if _cached_symbols and (now_ts - _cached_symbols_ts) < SYMBOL_CACHE_TTL_SEC:
+            return list(_cached_symbols)
+
     if "fapi." not in base_url:
         ex_resp = session.get(f"{base_url}/api/v3/exchangeInfo", timeout=20)
         ex_resp.raise_for_status()
@@ -180,6 +192,11 @@ def get_all_spot_usdt_symbols(session: requests.Session, base_url: str) -> List[
         symbols = sorted(set(symbols))
         if MAX_SYMBOLS > 0:
             symbols = symbols[:MAX_SYMBOLS]
+
+        with _symbol_cache_lock:
+            if symbols:
+                _cached_symbols = list(symbols)
+                _cached_symbols_ts = now_ts
         return symbols
 
     endpoint = "/fapi/v1/ticker/24hr"
@@ -199,7 +216,13 @@ def get_all_spot_usdt_symbols(session: requests.Session, base_url: str) -> List[
             valid.append((sym, q_vol))
     valid.sort(key=lambda x: x[1], reverse=True)
     names = [s[0] for s in valid]
-    return names[:MAX_SYMBOLS] if MAX_SYMBOLS > 0 else names
+    final_names = names[:MAX_SYMBOLS] if MAX_SYMBOLS > 0 else names
+
+    with _symbol_cache_lock:
+        if final_names:
+            _cached_symbols = list(final_names)
+            _cached_symbols_ts = now_ts
+    return final_names
 
 
 def _find_1h_divergence(
@@ -403,11 +426,11 @@ def _find_price_action(
 ) -> Optional[Dict[str, Any]]:
     """
     PRICE ACTION:
-    - 30m RSI > 1H RSI (aur 30m RSI gir na raha ho)
+    - Dono trends (SIDEWAYS aur UPTREND) mein 30m RSI > 1H RSI zaroori
     - 1H RSI upar ja raha ho (rsi_1h_now > rsi_1h_prev)
     - Current 1H candle low se upar bounce kar rahi ho (close_now > low_now)
-    - Case A (SIDEWAYS): 1H price sideways/range-bound + 1H RSI between 25.0 and 40.0
-    - Case B (UPTREND): 1H uptrend (close > EMA50 & EMA50 rising) + 1H RSI between 30.0 and 40.0
+    - SIDEWAYS: 1H sideways range + 1H RSI 25.0 se 40.0 ke darmiyan
+    - UPTREND: 1H uptrend (close > EMA50 & EMA50 rising) + 1H RSI 30.0 se 40.0 ke darmiyan
     """
     if df_1h is None or df_1h.empty or len(df_1h) < 60:
         return None
@@ -431,7 +454,7 @@ def _find_price_action(
     ):
         return None
 
-    # 30m RSI > 1H RSI confirmation
+    # Dono trends ke liye strict 30m RSI > 1H RSI confirmation
     if not (
         rsi_30m_now > rsi_1h_now
         and rsi_30m_prev > rsi_1h_prev
@@ -452,14 +475,11 @@ def _find_price_action(
     if not (close_now > low_now) or ema50_now <= 0:
         return None
 
-    # Sideways check over last 20 1H bars
     recent_highs = df_1h["high"].iloc[-21:-1].to_numpy(dtype=float)
     recent_lows = df_1h["low"].iloc[-21:-1].to_numpy(dtype=float)
     range_pct = (float(np.max(recent_highs)) - float(np.min(recent_lows))) / max(close_now, 1e-9)
     ema_dist_pct = abs(close_now - ema50_now) / ema50_now
     is_sideways = (range_pct <= 0.08) and (ema_dist_pct <= 0.035)
-
-    # Uptrend check on 1H
     is_uptrend = (close_now > ema50_now) and (ema50_now >= ema50_prev)
 
     signal_type: Optional[str] = None
@@ -492,6 +512,7 @@ def _scan_div_one_symbol(symbol: str, base_url: str) -> Optional[Dict[str, Any]]
     session.headers.update({"User-Agent": "FreedomWithAhmiiScanner/1.0"})
     try:
         df_1h = fetch_klines(session, symbol, "1h", base_url, limit=250)
+        time.sleep(0.05)
         df_30m = fetch_klines(session, symbol, "30m", base_url, limit=100)
         sig = _find_1h_divergence(df_1h, df_30m)
         if not sig:
@@ -515,7 +536,9 @@ def _scan_v1_one_symbol(symbol: str, base_url: str) -> Optional[Dict[str, Any]]:
     session.headers.update({"User-Agent": "FreedomWithAhmiiScanner/1.0"})
     try:
         df_1d = fetch_klines(session, symbol, "1d", base_url, limit=100)
+        time.sleep(0.05)
         df_1h = fetch_klines(session, symbol, "1h", base_url, limit=120)
+        time.sleep(0.05)
         df_30m = fetch_klines(session, symbol, "30m", base_url, limit=100)
         sig = _find_scanner_v1(df_1d, df_1h, df_30m)
         if not sig:
@@ -539,6 +562,7 @@ def _scan_pa_one_symbol(symbol: str, base_url: str) -> Optional[Dict[str, Any]]:
     session.headers.update({"User-Agent": "FreedomWithAhmiiScanner/1.0"})
     try:
         df_1h = fetch_klines(session, symbol, "1h", base_url, limit=100)
+        time.sleep(0.05)
         df_30m = fetch_klines(session, symbol, "30m", base_url, limit=100)
         sig = _find_price_action(df_1h, df_30m)
         if not sig:
@@ -587,12 +611,12 @@ def _div_loop() -> None:
                         with _state_lock:
                             _div_status["scanned_pairs"] = completed_count
                             _div_status["total_signals"] = len(_div_signals_map)
-                    time.sleep(0.02)
+                    time.sleep(0.08)
 
             if not _stop_div.is_set():
                 now_pkt = format_pkt_time(datetime.now(timezone.utc))
                 with _state_lock:
-                    _div_status["last_scan_pkt"] = f"Cycle done ({now_pkt}) — restarting..."
+                    _div_status["last_scan_pkt"] = f"Cycle done ({now_pkt}) — waiting {SCAN_INTERVAL_SEC}s..."
                     _div_status["scanned_pairs"] = len(symbols)
                     _div_status["total_pairs"] = len(symbols)
                     _div_status["total_signals"] = len(_div_signals_map)
@@ -601,7 +625,7 @@ def _div_loop() -> None:
             with _state_lock:
                 _div_status["last_scan_pkt"] = f"Error: {exc}"
 
-        if SCAN_INTERVAL_SEC > 0:
+        if SCAN_INTERVAL_SEC > 0 and not _stop_div.is_set():
             _stop_div.wait(SCAN_INTERVAL_SEC)
 
     setup_session.close()
@@ -642,12 +666,12 @@ def _v1_loop() -> None:
                         with _state_lock:
                             _v1_status["scanned_pairs"] = completed_count
                             _v1_status["total_signals"] = len(_v1_signals_map)
-                    time.sleep(0.02)
+                    time.sleep(0.08)
 
             if not _stop_v1.is_set():
                 now_pkt = format_pkt_time(datetime.now(timezone.utc))
                 with _state_lock:
-                    _v1_status["last_scan_pkt"] = f"Cycle done ({now_pkt}) — restarting..."
+                    _v1_status["last_scan_pkt"] = f"Cycle done ({now_pkt}) — waiting {SCAN_INTERVAL_SEC}s..."
                     _v1_status["scanned_pairs"] = len(symbols)
                     _v1_status["total_pairs"] = len(symbols)
                     _v1_status["total_signals"] = len(_v1_signals_map)
@@ -656,7 +680,7 @@ def _v1_loop() -> None:
             with _state_lock:
                 _v1_status["last_scan_pkt"] = f"Error: {exc}"
 
-        if SCAN_INTERVAL_SEC > 0:
+        if SCAN_INTERVAL_SEC > 0 and not _stop_v1.is_set():
             _stop_v1.wait(SCAN_INTERVAL_SEC)
 
     setup_session.close()
@@ -697,12 +721,12 @@ def _pa_loop() -> None:
                         with _state_lock:
                             _pa_status["scanned_pairs"] = completed_count
                             _pa_status["total_signals"] = len(_pa_signals_map)
-                    time.sleep(0.02)
+                    time.sleep(0.08)
 
             if not _stop_pa.is_set():
                 now_pkt = format_pkt_time(datetime.now(timezone.utc))
                 with _state_lock:
-                    _pa_status["last_scan_pkt"] = f"Cycle done ({now_pkt}) — restarting..."
+                    _pa_status["last_scan_pkt"] = f"Cycle done ({now_pkt}) — waiting {SCAN_INTERVAL_SEC}s..."
                     _pa_status["scanned_pairs"] = len(symbols)
                     _pa_status["total_pairs"] = len(symbols)
                     _pa_status["total_signals"] = len(_pa_signals_map)
@@ -711,7 +735,7 @@ def _pa_loop() -> None:
             with _state_lock:
                 _pa_status["last_scan_pkt"] = f"Error: {exc}"
 
-        if SCAN_INTERVAL_SEC > 0:
+        if SCAN_INTERVAL_SEC > 0 and not _stop_pa.is_set():
             _stop_pa.wait(SCAN_INTERVAL_SEC)
 
     setup_session.close()
@@ -727,7 +751,6 @@ def on_shutdown() -> None:
     _stop_pa.set()
 
 
-# ---- Divergence Scanner Controls ----
 @app.post("/api/div/start")
 def start_div() -> JSONResponse:
     global _thread_div
@@ -763,7 +786,6 @@ def clear_div() -> JSONResponse:
     return JSONResponse({"ok": True, "message": "Divergence signals cleared"})
 
 
-# ---- Scanner V1 Controls ----
 @app.post("/api/v1/start")
 def start_v1() -> JSONResponse:
     global _thread_v1
@@ -799,7 +821,6 @@ def clear_v1() -> JSONResponse:
     return JSONResponse({"ok": True, "message": "Scanner V1 signals cleared"})
 
 
-# ---- PRICE ACTION Controls ----
 @app.post("/api/pa/start")
 def start_pa() -> JSONResponse:
     global _thread_pa
