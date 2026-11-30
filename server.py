@@ -4,96 +4,55 @@ import pandas as pd
 import requests
 
 PKT = timezone(timedelta(hours=5))
+BINANCE_KLINES_URL = "https://api.binance.com/api/v3/klines"
 
 
-def compute_rsi(series: pd.Series, length: int = 14) -> pd.Series:
-    delta = series.diff()
+def calc_rsi(close_series: pd.Series, period: int = 14) -> pd.Series:
+    delta = close_series.diff()
     gain = delta.clip(lower=0.0)
     loss = -delta.clip(upper=0.0)
 
-    avg_gain = gain.ewm(alpha=1.0 / length, adjust=False).mean()
-    avg_loss = loss.ewm(alpha=1.0 / length, adjust=False).mean()
+    avg_gain = gain.ewm(alpha=1.0 / period, adjust=False).mean()
+    avg_loss = loss.ewm(alpha=1.0 / period, adjust=False).mean()
 
     rs = avg_gain / avg_loss.replace(0.0, 1e-12)
-    rsi = 100.0 - (100.0 / (1.0 + rs))
-    return rsi.fillna(50.0)
+    return (100.0 - (100.0 / (1.0 + rs))).fillna(50.0)
 
 
-def fetch_klines(symbol: str, interval: str, limit: int = 120) -> pd.DataFrame:
-    url = "https://api.binance.com/api/v3/klines"
-    resp = requests.get(
-        url,
+def get_klines(symbol: str, interval: str, limit: int = 100) -> pd.DataFrame:
+    r = requests.get(
+        BINANCE_KLINES_URL,
         params={"symbol": symbol.upper(), "interval": interval, "limit": limit},
         timeout=10,
     )
-    resp.raise_for_status()
-    raw = resp.json()
+    r.raise_for_status()
+    rows = r.json()
 
     df = pd.DataFrame(
-        raw,
+        rows,
         columns=[
-            "open_time",
-            "open",
-            "high",
-            "low",
-            "close",
-            "volume",
-            "close_time",
-            "quote_volume",
-            "trades",
-            "taker_buy_base",
-            "taker_buy_quote",
-            "ignore",
+            "open_time", "open", "high", "low", "close", "volume",
+            "close_time", "quote_vol", "trades", "taker_base", "taker_quote", "ignore"
         ],
     )
-    for col in ["open", "high", "low", "close", "volume"]:
-        df[col] = df[col].astype(float)
+    for c in ["open", "high", "low", "close", "volume"]:
+        df[c] = df[c].astype(float)
 
-    df["rsi"] = compute_rsi(df["close"], length=14)
+    df["rsi"] = calc_rsi(df["close"], 14)
     return df
 
 
-def has_clean_support_trendline(df_1h: pd.DataFrame, lookback: int = 25) -> bool:
-    """
-    Ensures two recent swing lows form a clean rising/supporting slope
-    without recent candle bodies piercing sharply below the projected line.
-    """
-    sub = df_1h.iloc[-(lookback + 1) : -1].reset_index(drop=True)
-    if len(sub) < 10:
-        return True
+def check_live_signal(symbol: str) -> dict | None:
+    df_1h = get_klines(symbol, "1h", limit=100)
+    df_30m = get_klines(symbol, "30m", limit=100)
 
-    lows = sub["low"].tolist()
-    pivots = []
-    for i in range(2, len(lows) - 2):
-        if lows[i] <= lows[i - 1] and lows[i] <= lows[i - 2] and lows[i] <= lows[i + 1] and lows[i] <= lows[i + 2]:
-            pivots.append((i, lows[i]))
-
-    if len(pivots) < 2:
-        return True
-
-    (x1, y1), (x2, y2) = pivots[-2], pivots[-1]
-    if x2 == x1 or y1 <= 0:
-        return False
-
-    slope = (y2 - y1) / (x2 - x1)
-    curr_x = len(sub)
-    proj_price = y2 + slope * (curr_x - x2)
-
-    curr_body_low = min(float(df_1h["open"].iloc[-1]), float(df_1h["close"].iloc[-1]))
-    return curr_body_low >= proj_price * 0.998
-
-
-def evaluate_live_1h_divergence(symbol: str, min_bounce_pct: float = 0.15) -> dict | None:
-    df_1h = fetch_klines(symbol, "1h", limit=120)
-    df_30m = fetch_klines(symbol, "30m", limit=120)
-
-    if len(df_1h) < 20 or len(df_30m) < 5:
+    if len(df_1h) < 15 or len(df_30m) < 5:
         return None
 
-    # Live/unclosed current 1H candle is index -1
-    live_open = float(df_1h["open"].iloc[-1])
-    live_low = float(df_1h["low"].iloc[-1])
-    live_close = float(df_1h["close"].iloc[-1])
+    # Chalti hui (unclosed) 1H candle = index -1
+    o_1h = float(df_1h["open"].iloc[-1])
+    l_1h = float(df_1h["low"].iloc[-1])
+    c_1h = float(df_1h["close"].iloc[-1])
 
     rsi_1h_prev = float(df_1h["rsi"].iloc[-2])
     rsi_1h_now = float(df_1h["rsi"].iloc[-1])
@@ -101,56 +60,43 @@ def evaluate_live_1h_divergence(symbol: str, min_bounce_pct: float = 0.15) -> di
     rsi_30m_prev = float(df_30m["rsi"].iloc[-2])
     rsi_30m_now = float(df_30m["rsi"].iloc[-1])
 
-    # 1. 1H RSI strictly between 25 and 40
-    if not (25.0 <= rsi_1h_now <= 40.0):
-        return None
+    # 1. 1H RSI 25 se 40 ke darmiyan
+    rsi_1h_in_range = 25.0 <= rsi_1h_now <= 40.0
 
-    # 2. Strict 30m RSI > 1H RSI and both rising
-    if not (rsi_30m_now > rsi_1h_now and rsi_30m_now > rsi_30m_prev and rsi_1h_now > rsi_1h_prev):
-        return None
+    # 2. 30m RSI > 1H RSI aur 30m momentum positive (upar ja raha)
+    rsi_30m_strong = (rsi_30m_now > rsi_1h_now) and (rsi_30m_now > rsi_30m_prev)
 
-    # 3. Current live candle makes a lower low + wick bounce upward
-    prev_low = float(df_1h["low"].iloc[-11:-1].min())
-    if not (live_low < prev_low):
-        return None
+    # 3. Lower low + neeche se wick bounce upar ki taraf
+    prev_low = float(df_1h["low"].iloc[-10:-1].min())
+    lower_low_bounce = (l_1h < prev_low) and (c_1h > l_1h) and (l_1h < min(o_1h, c_1h))
 
-    bounce_pct = ((live_close - live_low) / live_low) * 100.0 if live_low > 0 else 0.0
-    has_wick = live_low < min(live_open, live_close)
-    if not (has_wick and bounce_pct >= min_bounce_pct and live_close > live_low):
-        return None
+    # 4. Bullish RSI divergence support (price lower low, RSI pichle low se upar)
+    prev_rsi_low = float(df_1h["rsi"].iloc[-10:-1].min())
+    rsi_up = (rsi_1h_now > prev_rsi_low) and (rsi_1h_now >= rsi_1h_prev)
 
-    # 4. Bullish divergence: Price makes lower low while 1H RSI makes higher low
-    prev_rsi_low = float(df_1h["rsi"].iloc[-11:-1].min())
-    if not (rsi_1h_now > prev_rsi_low):
-        return None
+    if rsi_1h_in_range and rsi_30m_strong and lower_low_bounce and rsi_up:
+        return {
+            "symbol": symbol.upper(),
+            "type": "1H LIVE DIV",
+            "price": c_1h,
+            "rsi_1h": f"{rsi_1h_prev:.1f} -> {rsi_1h_now:.1f}",
+            "rsi_30m": f"{rsi_30m_prev:.1f} -> {rsi_30m_now:.1f}",
+            "lows": f"{prev_low} -> {l_1h}",
+            "status": "LIVE CANDLE",
+            "time_pkt": datetime.now(PKT).strftime("%H:%M:%S PKT"),
+        }
 
-    # 5. Clean trendline check
-    if not has_clean_support_trendline(df_1h):
-        return None
-
-    return {
-        "symbol": symbol.upper(),
-        "type": "1H_LIVE_BULL_DIV",
-        "price": live_close,
-        "rsi_1h_prev": round(rsi_1h_prev, 1),
-        "rsi_1h_now": round(rsi_1h_now, 1),
-        "rsi_30m_now": round(rsi_30m_now, 1),
-        "low_prev": prev_low,
-        "low_now": live_low,
-        "bounce_pct": round(bounce_pct, 2),
-        "candle_state": "LIVE_UNCLOSED",
-        "detected_pkt": datetime.now(PKT).strftime("%Y-%m-%d %I:%M:%S %p PKT"),
-    }
+    return None
 
 
-def scan_spot_pairs(symbols: list[str], sleep_sec: float = 0.15) -> list[dict]:
-    signals = []
+def run_scanner(symbols: list[str], delay: float = 0.15) -> list[dict]:
+    found = []
     for sym in symbols:
         try:
-            sig = evaluate_live_1h_divergence(sym)
-            if sig:
-                signals.append(sig)
-        except Exception as exc:
-            print(f"[WARN] {sym}: {exc}")
-        time.sleep(sleep_sec)
-    return signals
+            res = check_live_signal(sym)
+            if res:
+                found.append(res)
+        except Exception as e:
+            print(f"Error on {sym}: {e}")
+        time.sleep(delay)
+    return found
