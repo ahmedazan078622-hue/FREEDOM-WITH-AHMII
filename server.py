@@ -44,8 +44,6 @@ _thread_v1: Optional[threading.Thread] = None
 _control_lock = threading.Lock()
 _state_lock = threading.Lock()
 
-# Stored by unique key (e.g. "BTCUSDT:REGULAR_BULLISH" or "BTCUSDT:SCANNER_V1")
-# so signals stay visible until user explicitly clicks Clear.
 _div_signals_map: Dict[str, Dict[str, Any]] = {}
 _v1_signals_map: Dict[str, Dict[str, Any]] = {}
 
@@ -194,94 +192,12 @@ def get_all_spot_usdt_symbols(session: requests.Session, base_url: str) -> List[
     return names[:MAX_SYMBOLS] if MAX_SYMBOLS > 0 else names
 
 
-def _is_clean_price_trendline(
-    opens: np.ndarray,
-    closes: np.ndarray,
-    lows: np.ndarray,
-    prev_idx: int,
-    target_idx: int,
-) -> bool:
-    span = target_idx - prev_idx
-    if span <= 1:
-        return True
-
-    y1 = float(lows[prev_idx])
-    y2 = float(lows[target_idx])
-    eps = max(abs(y1), abs(y2), 1e-9) * 1e-4
-
-    for k in range(1, span):
-        idx = prev_idx + k
-        t = k / span
-        line_val = y1 + (y2 - y1) * t
-        body_top = max(float(opens[idx]), float(closes[idx]))
-        if body_top >= (line_val - eps):
-            return False
-
-    return True
-
-
-def _is_clean_rsi_line_bullish_reg(
-    rsis: np.ndarray,
-    prev_idx: int,
-    target_idx: int,
-) -> bool:
-    span = target_idx - prev_idx
-    if span <= 1:
-        return True
-
-    r1 = float(rsis[prev_idx])
-    r2 = float(rsis[target_idx])
-    between = rsis[prev_idx + 1 : target_idx]
-    if np.any(np.isnan(between)):
-        return False
-
-    if float(np.min(between)) < (r1 - 0.05):
-        return False
-
-    for k in range(1, span):
-        idx = prev_idx + k
-        t = k / span
-        line_rsi = r1 + (r2 - r1) * t
-        if float(rsis[idx]) < (line_rsi - 0.10):
-            return False
-
-    return True
-
-
-def _is_clean_rsi_line_bullish_hid(
-    rsis: np.ndarray,
-    prev_idx: int,
-    target_idx: int,
-) -> bool:
-    span = target_idx - prev_idx
-    if span <= 1:
-        return True
-
-    r1 = float(rsis[prev_idx])
-    r2 = float(rsis[target_idx])
-    between = rsis[prev_idx + 1 : target_idx]
-    if np.any(np.isnan(between)):
-        return False
-
-    if float(np.max(between)) > (r1 + 0.05) or float(np.min(between)) <= (r2 - 0.05):
-        return False
-
-    for k in range(1, span):
-        idx = prev_idx + k
-        t = k / span
-        line_rsi = r1 + (r2 - r1) * t
-        if float(rsis[idx]) > (line_rsi + 0.10):
-            return False
-
-    return True
-
-
 def _find_1h_divergence(
     df_1h: pd.DataFrame,
     df_30m: pd.DataFrame,
-    min_bars: int = 5,
-    max_bars: int = 50,
-    rsi_min: float = 20.0,
+    min_bars: int = 4,
+    max_bars: int = 60,
+    rsi_min: float = 15.0,
     rsi_max: float = 40.0,
 ) -> Optional[Dict[str, Any]]:
     if df_1h is None or df_1h.empty or len(df_1h) < 210:
@@ -293,7 +209,6 @@ def _find_1h_divergence(
     rsi_30m_s = calculate_rsi(df_30m["close"], 14)
     ema_200_s = df_1h["close"].ewm(span=200, adjust=False).mean()
 
-    opens = df_1h["open"].to_numpy(dtype=float)
     lows = df_1h["low"].to_numpy(dtype=float)
     highs = df_1h["high"].to_numpy(dtype=float)
     closes = df_1h["close"].to_numpy(dtype=float)
@@ -311,7 +226,7 @@ def _find_1h_divergence(
         return None
 
     # 1. 1H RSI <= 40.0
-    if live_rsi_1h > rsi_max or not (rsi_min <= live_rsi_1h <= rsi_max):
+    if not (rsi_min <= live_rsi_1h <= rsi_max):
         return None
 
     # 2. RSI upar ja raha ho
@@ -346,13 +261,11 @@ def _find_1h_divergence(
         ):
             continue
 
-        if not _is_clean_price_trendline(opens, closes, lows, prev_idx, live_idx):
-            continue
-
         prev_low = float(lows[prev_idx])
         prev_rsi = float(rsis[prev_idx])
 
         between_lows = lows[prev_idx + 1 : live_idx]
+        between_rsis = rsis[prev_idx + 1 : live_idx]
         if len(between_lows) == 0:
             continue
 
@@ -361,10 +274,10 @@ def _find_1h_divergence(
         # REGULAR BULLISH: Price Lower Low + Bounce Up | RSI Higher Low + Move Up
         price_drop_pct = (prev_low - curr_low) / prev_low
         rsi_gain = curr_rsi - prev_rsi
-        clean_price_reg = np.min(between_lows) > curr_low
-        clean_rsi_reg = _is_clean_rsi_line_bullish_reg(rsis, prev_idx, live_idx)
+        clean_price_reg = float(np.min(between_lows)) > curr_low
+        clean_rsi_reg = float(np.min(between_rsis)) >= (prev_rsi - 0.3)
 
-        if clean_price_reg and clean_rsi_reg and price_drop_pct >= 0.005 and rsi_gain >= 3.0:
+        if clean_price_reg and clean_rsi_reg and price_drop_pct >= 0.003 and rsi_gain >= 2.0:
             return {
                 "type": "REGULAR_BULLISH",
                 "timeframe": "60",
@@ -379,13 +292,13 @@ def _find_1h_divergence(
             }
 
         # HIDDEN BULLISH: Uptrend above EMA 200, 1H RSI <= 40.0
-        if is_uptrend and (30.0 <= curr_rsi <= rsi_max):
+        if is_uptrend and (25.0 <= curr_rsi <= rsi_max):
             price_higher_pct = (curr_low - prev_low) / prev_low
             rsi_drop = prev_rsi - curr_rsi
-            clean_price_hid = np.min(between_lows) >= prev_low
-            clean_rsi_hid = _is_clean_rsi_line_bullish_hid(rsis, prev_idx, live_idx)
+            clean_price_hid = float(np.min(between_lows)) >= prev_low
+            clean_rsi_hid = float(np.max(between_rsis)) <= (prev_rsi + 0.3)
 
-            if clean_price_hid and clean_rsi_hid and price_higher_pct >= 0.005 and rsi_drop >= 3.0:
+            if clean_price_hid and clean_rsi_hid and price_higher_pct >= 0.003 and rsi_drop >= 2.0:
                 return {
                     "type": "HIDDEN_BULLISH",
                     "timeframe": "60",
@@ -529,7 +442,6 @@ def _div_loop() -> None:
                 _div_status["last_scan_pkt"] = f"Scanning {len(symbols)} Spot USDT pairs..."
 
             completed_count = 0
-
             with ThreadPoolExecutor(max_workers=SCAN_WORKERS) as executor:
                 futures = {
                     executor.submit(_scan_div_one_symbol, sym, BASE_URL): sym
@@ -585,7 +497,6 @@ def _v1_loop() -> None:
                 _v1_status["last_scan_pkt"] = f"Scanning {len(symbols)} Spot USDT pairs..."
 
             completed_count = 0
-
             with ThreadPoolExecutor(max_workers=SCAN_WORKERS) as executor:
                 futures = {
                     executor.submit(_scan_v1_one_symbol, sym, BASE_URL): sym
@@ -634,7 +545,6 @@ def on_shutdown() -> None:
     _stop_v1.set()
 
 
-# ---- Divergence Scanner Controls ----
 @app.post("/api/div/start")
 def start_div() -> JSONResponse:
     global _thread_div
@@ -670,7 +580,6 @@ def clear_div() -> JSONResponse:
     return JSONResponse({"ok": True, "message": "Divergence signals cleared"})
 
 
-# ---- Scanner V1 Controls ----
 @app.post("/api/v1/start")
 def start_v1() -> JSONResponse:
     global _thread_v1
@@ -706,21 +615,6 @@ def clear_v1() -> JSONResponse:
     return JSONResponse({"ok": True, "message": "Scanner V1 signals cleared"})
 
 
-# Backward-compatible endpoints
-@app.post("/api/scan/start")
-def start_all_compat() -> JSONResponse:
-    start_div()
-    start_v1()
-    return JSONResponse({"ok": True, "message": "Both scanners started"})
-
-
-@app.post("/api/scan/stop")
-def stop_all_compat() -> JSONResponse:
-    stop_div()
-    stop_v1()
-    return JSONResponse({"ok": True, "message": "Both scanners stopped"})
-
-
 @app.get("/health")
 def health() -> Dict[str, Any]:
     with _state_lock:
@@ -746,14 +640,8 @@ def api_signals() -> JSONResponse:
         )
         return JSONResponse(
             content={
-                "divergence": {
-                    "status": dict(_div_status),
-                    "signals": div_list,
-                },
-                "v1": {
-                    "status": dict(_v1_status),
-                    "signals": v1_list,
-                },
+                "divergence": {"status": dict(_div_status), "signals": div_list},
+                "v1": {"status": dict(_v1_status), "signals": v1_list},
             }
         )
 
@@ -813,14 +701,8 @@ def dashboard() -> str:
       <table>
         <thead>
           <tr>
-            <th>Symbol</th>
-            <th>Type</th>
-            <th>Price</th>
-            <th>1H RSI (Prev &rarr; Now)</th>
-            <th>30m RSI</th>
-            <th>Lows (Prev &rarr; Now)</th>
-            <th>Candles</th>
-            <th>Detected (PKT)</th>
+            <th>Symbol</th><th>Type</th><th>Price</th><th>1H RSI (Prev &rarr; Now)</th>
+            <th>30m RSI</th><th>Lows (Prev &rarr; Now)</th><th>Candles</th><th>Detected (PKT)</th>
           </tr>
         </thead>
         <tbody id="divRows">
@@ -842,14 +724,8 @@ def dashboard() -> str:
       <table>
         <thead>
           <tr>
-            <th>Symbol</th>
-            <th>Type</th>
-            <th>Price</th>
-            <th>1H RSI (Prev &rarr; Now)</th>
-            <th>30m RSI</th>
-            <th>Lows (Prev &rarr; Now)</th>
-            <th>Candles</th>
-            <th>Detected (PKT)</th>
+            <th>Symbol</th><th>Type</th><th>Price</th><th>1H RSI (Prev &rarr; Now)</th>
+            <th>30m RSI</th><th>Lows (Prev &rarr; Now)</th><th>Candles</th><th>Detected (PKT)</th>
           </tr>
         </thead>
         <tbody id="v1Rows">
@@ -925,7 +801,7 @@ def dashboard() -> str:
           document.getElementById('divRows'),
           document.getElementById('btnDivStart'),
           document.getElementById('btnDivStop'),
-          'Scanning all Spot USDT coins for live wick + price up + RSI up divergence... (Auto-refreshing every 5s)',
+          'Scanning all Spot USDT coins for 1H Bullish Divergence... (Auto-refreshing every 5s)',
           'Divergence scanner stopped. Click "Start Divergence" to start.'
         );
         renderSection(
