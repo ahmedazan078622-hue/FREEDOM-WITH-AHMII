@@ -19,9 +19,7 @@ BASE_URL = (
     if MARKET_TYPE == "FUTURES"
     else "https://data-api.binance.vision"
 )
-# 0 means start next scan immediately after completing current cycle
 SCAN_INTERVAL_SEC = int(os.getenv("SCAN_INTERVAL_SEC", "0"))
-# 0 means scan ALL Binance Spot USDT coins
 MAX_SYMBOLS = int(os.getenv("MAX_SYMBOLS", "0"))
 MIN_QUOTE_VOLUME = float(os.getenv("MIN_QUOTE_VOLUME", "0"))
 SCAN_WORKERS = int(os.getenv("SCAN_WORKERS", "10"))
@@ -236,11 +234,11 @@ def _find_1h_divergence(
     if not (rsi_min <= live_rsi_1h <= rsi_max):
         return None
 
-    # 2. 1H RSI upar ja raha ho
+    # 2. 1H RSI upar move kar raha ho
     if not (live_rsi_1h > prev_bar_rsi):
         return None
 
-    # 3. 30m RSI > 1H RSI (aur 30m RSI upar move kar raha ho)
+    # 3. 30m RSI > 1H RSI (aur 30m RSI gir na raha ho)
     if not (
         rsi_30m_now > live_rsi_1h
         and rsi_30m_prev > prev_bar_rsi
@@ -282,7 +280,7 @@ def _find_1h_divergence(
 
         bar_diff = int(live_idx - prev_idx)
 
-        # REGULAR BULLISH on 1H: Price Lower Low + Bounce Up | 1H RSI Higher Low + Move Up
+        # REGULAR BULLISH on 1H
         price_drop_pct = (prev_low - curr_low) / prev_low
         rsi_gain = curr_rsi - prev_rsi
         clean_price_reg = float(np.min(between_lows)) > curr_low
@@ -302,7 +300,7 @@ def _find_1h_divergence(
                 "candles": bar_diff,
             }
 
-        # HIDDEN BULLISH on 1H: Uptrend above EMA 200, 1H RSI <= 40.0
+        # HIDDEN BULLISH on 1H
         if is_uptrend and (25.0 <= curr_rsi <= rsi_max):
             price_higher_pct = (curr_low - prev_low) / prev_low
             rsi_drop = prev_rsi - curr_rsi
