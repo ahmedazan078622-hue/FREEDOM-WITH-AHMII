@@ -11,15 +11,19 @@ app = Flask(__name__)
 PKT = timezone(timedelta(hours=5))
 BINANCE_BASE = "https://api.binance.com/api/v3"
 
+SESSION = requests.Session()
+SESSION.headers.update({"User-Agent": "Mozilla/5.0"})
+
 STATE = {
     "running": False,
     "pairs_checked": 0,
+    "total_pairs": 0,
     "signals": [],
     "last_scan_pkt": None,
     "error": None,
 }
 LOCK = threading.Lock()
-STOP_EVENT = threading.Event()
+WORKER_THREAD = None
 
 
 def compute_rsi(series: pd.Series, period: int = 14) -> pd.Series:
@@ -32,28 +36,33 @@ def compute_rsi(series: pd.Series, period: int = 14) -> pd.Series:
     return (100.0 - (100.0 / (1.0 + rs))).fillna(50.0)
 
 
-def fetch_spot_usdt_symbols(limit: int = 120) -> list[str]:
-    resp = requests.get(f"{BINANCE_BASE}/ticker/24hr", timeout=12)
+def fetch_spot_usdt_symbols(limit: int = 100) -> list[str]:
+    resp = SESSION.get(f"{BINANCE_BASE}/ticker/24hr", timeout=10)
     resp.raise_for_status()
-    tickers = resp.json()
-    usdt_pairs = [
-        t for t in tickers
-        if isinstance(t.get("symbol"), str)
-        and t["symbol"].endswith("USDT")
-        and not t["symbol"].endswith(("UPUSDT", "DOWNUSDT", "BULLUSDT", "BEARUSDT"))
+    data = resp.json()
+    if not isinstance(data, list):
+        return []
+    pairs = [
+        item for item in data
+        if isinstance(item.get("symbol"), str)
+        and item["symbol"].endswith("USDT")
+        and not item["symbol"].endswith(("UPUSDT", "DOWNUSDT", "BULLUSDT", "BEARUSDT"))
     ]
-    usdt_pairs.sort(key=lambda x: float(x.get("quoteVolume", 0.0)), reverse=True)
-    return [t["symbol"] for t in usdt_pairs[:limit]]
+    pairs.sort(key=lambda x: float(x.get("quoteVolume") or 0.0), reverse=True)
+    return [p["symbol"] for p in pairs[:limit]]
 
 
-def fetch_klines(symbol: str, interval: str, limit: int = 100) -> pd.DataFrame:
-    resp = requests.get(
+def fetch_klines(symbol: str, interval: str, limit: int = 80) -> pd.DataFrame | None:
+    resp = SESSION.get(
         f"{BINANCE_BASE}/klines",
         params={"symbol": symbol, "interval": interval, "limit": limit},
         timeout=10,
     )
     resp.raise_for_status()
     rows = resp.json()
+    if not isinstance(rows, list) or len(rows) < 20:
+        return None
+
     df = pd.DataFrame(
         rows,
         columns=[
@@ -62,15 +71,19 @@ def fetch_klines(symbol: str, interval: str, limit: int = 100) -> pd.DataFrame:
         ],
     )
     for col in ["open", "high", "low", "close", "volume"]:
-        df[col] = df[col].astype(float)
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    df = df.dropna(subset=["open", "high", "low", "close"]).reset_index(drop=True)
+    if len(df) < 20:
+        return None
+
     df["rsi"] = compute_rsi(df["close"], 14)
     return df
 
 
-def check_dabba1_live_divergence(symbol: str) -> dict | None:
-    df_1h = fetch_klines(symbol, "1h", limit=100)
-    df_30m = fetch_klines(symbol, "30m", limit=100)
-    if len(df_1h) < 15 or len(df_30m) < 5:
+def check_live_1h_div(symbol: str) -> dict | None:
+    df_1h = fetch_klines(symbol, "1h", limit=80)
+    df_30m = fetch_klines(symbol, "30m", limit=80)
+    if df_1h is None or df_30m is None:
         return None
 
     # Live / unclosed current 1H candle (-1)
@@ -84,21 +97,21 @@ def check_dabba1_live_divergence(symbol: str) -> dict | None:
     rsi_30m_prev = float(df_30m["rsi"].iloc[-2])
     rsi_30m_now = float(df_30m["rsi"].iloc[-1])
 
-    # 1. 1H RSI strictly between 25 and 40
-    in_rsi_range = 25.0 <= rsi_1h_now <= 40.0
+    # 1. 1H RSI between 25 and 40
+    in_rsi_25_40 = 25.0 <= rsi_1h_now <= 40.0
 
-    # 2. 30m RSI > 1H RSI and 30m momentum positive (rising)
+    # 2. 30m RSI > 1H RSI and 30m momentum rising
     momo_30m_ok = (rsi_30m_now > rsi_1h_now) and (rsi_30m_now > rsi_30m_prev)
 
-    # 3. Current live candle makes a lower low + wick bounce upward
+    # 3. Live candle lower low + wick bounce up
     prev_low = float(df_1h["low"].iloc[-10:-1].min())
     wick_bounce = (l_1h < prev_low) and (c_1h > l_1h) and (l_1h < min(o_1h, c_1h))
 
-    # 4. Bullish divergence support: price makes lower low, 1H RSI stays above prior low
+    # 4. Bullish divergence support (price lower low, RSI above prior low & not dropping)
     prev_rsi_low = float(df_1h["rsi"].iloc[-10:-1].min())
     div_ok = (rsi_1h_now > prev_rsi_low) and (rsi_1h_now >= rsi_1h_prev)
 
-    if in_rsi_range and momo_30m_ok and wick_bounce and div_ok:
+    if in_rsi_25_40 and momo_30m_ok and wick_bounce and div_ok:
         return {
             "symbol": symbol,
             "type": "1H LIVE DIV (25-40)",
@@ -112,93 +125,121 @@ def check_dabba1_live_divergence(symbol: str) -> dict | None:
     return None
 
 
-def scan_loop():
-    while not STOP_EVENT.is_set():
+def scanner_worker():
+    while True:
         with LOCK:
             if not STATE["running"]:
+                STATE["pairs_checked"] = 0
                 break
+
         try:
-            symbols = fetch_spot_usdt_symbols(limit=120)
+            symbols = fetch_spot_usdt_symbols(limit=100)
+            with LOCK:
+                STATE["total_pairs"] = len(symbols)
+                STATE["pairs_checked"] = 0
+                STATE["error"] = None
+
             found = []
             for idx, sym in enumerate(symbols, start=1):
-                if STOP_EVENT.is_set():
-                    break
                 with LOCK:
                     if not STATE["running"]:
                         break
                     STATE["pairs_checked"] = idx
 
-                sig = check_dabba1_live_divergence(sym)
-                if sig:
-                    found.append(sig)
-                time.sleep(0.12)
+                try:
+                    sig = check_live_1h_div(sym)
+                    if sig:
+                        found.append(sig)
+                except Exception:
+                    continue
+
+                time.sleep(0.1)
 
             with LOCK:
-                STATE["signals"] = found
-                STATE["last_scan_pkt"] = datetime.now(PKT).strftime("%Y-%m-%d %H:%M:%S PKT")
-                STATE["error"] = None
+                if STATE["running"]:
+                    STATE["signals"] = found
+                    STATE["last_scan_pkt"] = datetime.now(PKT).strftime("%Y-%m-%d %H:%M:%S PKT")
+
         except Exception as exc:
             with LOCK:
                 STATE["error"] = str(exc)
 
-        for _ in range(15):
-            if STOP_EVENT.is_set():
-                break
+        for _ in range(10):
             with LOCK:
                 if not STATE["running"]:
                     break
             time.sleep(1)
 
 
-HTML_PAGE = """
+PAGE_HTML = """
 <!doctype html>
 <html>
 <head>
+  <meta charset="utf-8">
   <title>Freedom With Ahmii — Live 1H Divergence</title>
   <style>
-    body { font-family: Arial, sans-serif; background: #0f172a; color: #e2e8f0; padding: 24px; }
-    button { padding: 8px 14px; margin-right: 8px; cursor: pointer; border: none; border-radius: 6px; font-weight: bold; }
-    .start { background: #16a34a; color: white; }
-    .stop { background: #dc2626; color: white; }
-    .clear { background: #475569; color: white; }
-    table { width: 100%; border-collapse: collapse; margin-top: 16px; background: #1e293b; }
-    th, td { padding: 10px; border: 1px solid #334155; text-align: left; }
+    body { font-family: Arial, sans-serif; background: #0f172a; color: #f1f5f9; margin: 24px; }
+    .btn { padding: 8px 14px; margin-right: 8px; border: none; border-radius: 6px; font-weight: bold; cursor: pointer; }
+    .start { background: #16a34a; color: #fff; }
+    .stop { background: #dc2626; color: #fff; }
+    .clear { background: #475569; color: #fff; }
+    .meta { margin: 14px 0; color: #cbd5e1; }
+    table { width: 100%; border-collapse: collapse; background: #1e293b; }
+    th, td { border: 1px solid #334155; padding: 10px; text-align: left; }
+    th { background: #0f172a; }
   </style>
 </head>
 <body>
   <h2>Dabba 1: Live 1H Bullish Divergence (1H RSI 25–40 • 30m RSI &gt; 1H RSI &amp; Up)</h2>
-  <button class="start" onclick="fetch('/start', {method:'POST'}).then(load)">Start Divergence</button>
-  <button class="stop" onclick="fetch('/stop', {method:'POST'}).then(load)">Stop Divergence</button>
-  <button class="clear" onclick="fetch('/clear', {method:'POST'}).then(load)">Clear Divergence</button>
-  <p id="status">Loading...</p>
+  <div>
+    <button class="btn start" onclick="act('/start')">Start Divergence</button>
+    <button class="btn stop" onclick="act('/stop')">Stop Divergence</button>
+    <button class="btn clear" onclick="act('/clear')">Clear Divergence</button>
+  </div>
+  <div class="meta" id="meta">Loading...</div>
   <table>
     <thead>
       <tr>
         <th>Symbol</th><th>Type</th><th>Price</th><th>1H RSI (Prev → Now)</th>
-        <th>30m RSI</th><th>Lows (Prev → Now)</th><th>Candles</th><th>Detected (PKT)</th>
+        <th>30m RSI (Prev → Now)</th><th>Lows (Prev → Now)</th><th>Candles</th><th>Detected (PKT)</th>
       </tr>
     </thead>
-    <tbody id="rows"></tbody>
+    <tbody id="tbody"></tbody>
   </table>
   <script>
-    async function load() {
-      const r = await fetch('/status');
-      const d = await r.json();
-      document.getElementById('status').innerText =
-        `Status: ${d.running ? 'RUNNING' : 'STOPPED'} | Pairs Checked: ${d.pairs_checked} | Signals: ${d.signals.length} | Last Scan: ${d.last_scan_pkt || '-'}${d.error ? ' | Error: ' + d.error : ''}`;
-      const tb = document.getElementById('rows');
-      if (!d.signals.length) {
-        tb.innerHTML = '<tr><td colspan="8">No live signals matching conditions right now.</td></tr>';
-        return;
-      }
-      tb.innerHTML = d.signals.map(s => `
-        <tr>
-          <td>${s.symbol}</td><td>${s.type}</td><td>${s.price}</td><td>${s.rsi_1h}</td>
-          <td>${s.rsi_30m}</td><td>${s.lows}</td><td>${s.candles}</td><td>${s.detected_pkt}</td>
-        </tr>`).join('');
+    async function act(path) {
+      await fetch(path, { method: 'POST' });
+      await refresh();
     }
-    load();
-    setInterval(load, 3000);
+    async function refresh() {
+      try {
+        const res = await fetch('/status');
+        const d = await res.json();
+        document.getElementById('meta').innerText =
+          `Status: ${d.running ? 'RUNNING' : 'STOPPED'} | Pairs: ${d.pairs_checked}/${d.total_pairs} | Signals: ${d.signals.length} | Last Scan: ${d.last_scan_pkt || '-'}${d.error ? ' | Note: ' + d.error : ''}`;
+        const tb = document.getElementById('tbody');
+        if (!d.signals || !d.signals.length) {
+          tb.innerHTML = '<tr><td colspan="8">No live 1H divergence signals right now.</td></tr>';
+          return;
+        }
+        tb.innerHTML = d.signals.map(s => `
+          <tr>
+            <td>${s.symbol}</td>
+            <td>${s.type}</td>
+            <td>${s.price}</td>
+            <td>${s.rsi_1h}</td>
+            <td>${s.rsi_30m}</td>
+            <td>${s.lows}</td>
+            <td>${s.candles}</td>
+            <td>${s.detected_pkt}</td>
+          </tr>
+        `).join('');
+      } catch (e) {
+        document.getElementById('meta').innerText = 'Status: Connecting...';
+      }
+    }
+    refresh();
+    setInterval(refresh, 2500);
   </script>
 </body>
 </html>
@@ -206,40 +247,54 @@ HTML_PAGE = """
 
 
 @app.route("/")
-def index():
-    return render_template_string(HTML_PAGE)
+def home():
+    return render_template_string(PAGE_HTML)
+
+
+@app.route("/health")
+def health():
+    return jsonify({"ok": True})
 
 
 @app.route("/status")
 def status():
     with LOCK:
-        return jsonify(dict(STATE))
+        return jsonify({
+            "running": STATE["running"],
+            "pairs_checked": STATE["pairs_checked"],
+            "total_pairs": STATE["total_pairs"],
+            "signals": list(STATE["signals"]),
+            "last_scan_pkt": STATE["last_scan_pkt"],
+            "error": STATE["error"],
+        })
 
 
 @app.route("/start", methods=["POST"])
-def start():
+def start_scan():
+    global WORKER_THREAD
     with LOCK:
-        if not STATE["running"]:
-            STATE["running"] = True
-            t = threading.Thread(target=scan_loop, daemon=True)
-            t.start()
-    return jsonify({"ok": True})
+        STATE["running"] = True
+        STATE["error"] = None
+        if WORKER_THREAD is None or not WORKER_THREAD.is_alive():
+            WORKER_THREAD = threading.Thread(target=scanner_worker, daemon=True)
+            WORKER_THREAD.start()
+    return jsonify({"ok": True, "running": True})
 
 
 @app.route("/stop", methods=["POST"])
-def stop():
+def stop_scan():
     with LOCK:
         STATE["running"] = False
-    return jsonify({"ok": True})
+    return jsonify({"ok": True, "running": False})
 
 
 @app.route("/clear", methods=["POST"])
-def clear():
+def clear_signals():
     with LOCK:
         STATE["signals"] = []
     return jsonify({"ok": True})
 
 
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 8080))
-    app.run(host="0.0.0.0", port=port)
+    port = int(os.environ.get("PORT", "8080"))
+    app.run(host="0.0.0.0", port=port, threaded=True)
