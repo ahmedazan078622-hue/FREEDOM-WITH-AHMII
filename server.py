@@ -117,7 +117,7 @@ def calculate_rsi(series: pd.Series, period: int = 14) -> pd.Series:
     return rsi.fillna(50.0)
 
 
-def calculate_smoothed_heikin_ashi(df: pd.DataFrame, smooth_len: int = 6) -> pd.DataFrame:
+def calculate_smoothed_heikin_ashi(df: pd.DataFrame, smooth_len: int = 10) -> pd.DataFrame:
     s_open = df["open"].ewm(span=smooth_len, adjust=False).mean()
     s_high = df["high"].ewm(span=smooth_len, adjust=False).mean()
     s_low = df["low"].ewm(span=smooth_len, adjust=False).mean()
@@ -263,7 +263,6 @@ def _find_1h_divergence(
     rsis = rsi_1h_s.to_numpy(dtype=float)
     ema200 = ema_200_s.to_numpy(dtype=float)
 
-    # Current running (live) 1H candle
     live_idx = len(df_1h) - 1
     prev_bar_idx = len(df_1h) - 2
 
@@ -281,13 +280,11 @@ def _find_1h_divergence(
     ):
         return None
 
-    # 1H RSI range (15 - 40) aur current candle par RSI upar mud raha ho
     if not (rsi_min <= live_rsi_1h <= rsi_max):
         return None
     if not (live_rsi_1h > prev_bar_rsi):
         return None
 
-    # 30m RSI confirmation: 30m RSI > 1H RSI aur upar ja raha ho
     if not (
         rsi_30m_now > live_rsi_1h
         and rsi_30m_prev > prev_bar_rsi
@@ -301,8 +298,6 @@ def _find_1h_divergence(
     curr_close = float(closes[live_idx])
     curr_rsi = live_rsi_1h
 
-    # Current candle wick bounce check:
-    # Price ne low laga kar upar bounce kiya ho (lower wick bani ho aur close low se upar ho)
     candle_span = curr_high - curr_low
     lower_wick = min(curr_open, curr_close) - curr_low
     if candle_span <= 0 or curr_close <= curr_low:
@@ -318,7 +313,6 @@ def _find_1h_divergence(
         if np.isnan(rsis[prev_idx]):
             continue
 
-        # Pichla swing low pivot check
         if not (
             lows[prev_idx] <= lows[prev_idx - 1]
             and lows[prev_idx] <= lows[prev_idx - 2]
@@ -337,8 +331,6 @@ def _find_1h_divergence(
 
         bar_diff = int(live_idx - prev_idx)
 
-        # 1) REGULAR BULLISH DIVERGENCE (Live Current Candle):
-        # Current candle ne Lower Low banaya + wick de kar upar ja rahi hai + RSI Higher Low bana kar upar ja raha hai
         price_drop_pct = (prev_low - curr_low) / prev_low
         rsi_gain = curr_rsi - prev_rsi
         clean_price_reg = float(np.min(between_lows)) > curr_low
@@ -358,8 +350,6 @@ def _find_1h_divergence(
                 "candles": bar_diff,
             }
 
-        # 2) HIDDEN BULLISH DIVERGENCE (Live Current Candle in Uptrend):
-        # Current candle ne Higher Low + wick bounce banaya aur RSI Lower Low bana kar upar mud gaya
         if is_uptrend and (25.0 <= curr_rsi <= rsi_max):
             price_higher_pct = (curr_low - prev_low) / prev_low
             rsi_drop = prev_rsi - curr_rsi
@@ -443,7 +433,7 @@ def _find_scanner_v1(
     if not (54.0 <= rsi_1h_now <= 56.0):
         return None
 
-    ha_1h = calculate_smoothed_heikin_ashi(df_1h, smooth_len=6)
+    ha_1h = calculate_smoothed_heikin_ashi(df_1h, smooth_len=10)
     ha_1h_green = bool(ha_1h["is_green"].iloc[-1])
     if not ha_1h_green:
         return None
@@ -451,7 +441,7 @@ def _find_scanner_v1(
     # 4) 30m RSI > 1H RSI aur 30m Smoothed HA Green
     rsi_30m_s = calculate_rsi(df_30m["close"], 14)
     rsi_30m_now = float(rsi_30m_s.iloc[-1])
-    ha_30m = calculate_smoothed_heikin_ashi(df_30m, smooth_len=6)
+    ha_30m = calculate_smoothed_heikin_ashi(df_30m, smooth_len=10)
     ha_30m_green = bool(ha_30m["is_green"].iloc[-1])
 
     if np.isnan(rsi_1h_now) or np.isnan(rsi_30m_now):
@@ -503,11 +493,7 @@ def _find_price_action(
     ):
         return None
 
-    if not (
-        rsi_30m_now > rsi_1h_now
-        and rsi_30m_prev > rsi_1h_prev
-        and rsi_30m_now >= rsi_30m_prev
-    ):
+    if not (rsi_30m_now > rsi_1h_now and rsi_30m_now >= rsi_30m_prev):
         return None
 
     if not (rsi_1h_now > rsi_1h_prev):
@@ -526,13 +512,14 @@ def _find_price_action(
     recent_lows = df_1h["low"].iloc[-21:-1].to_numpy(dtype=float)
     range_pct = (float(np.max(recent_highs)) - float(np.min(recent_lows))) / max(close_now, 1e-9)
     ema_dist_pct = abs(close_now - ema50_now) / ema50_now
-    is_sideways = (range_pct <= 0.08) and (ema_dist_pct <= 0.035)
+
+    is_sideways = (range_pct <= 0.12) and (ema_dist_pct <= 0.06)
     is_uptrend = (close_now > ema50_now) and (ema50_now >= ema50_prev)
 
     signal_type: Optional[str] = None
-    if is_sideways and (25.0 <= rsi_1h_now <= 40.0):
+    if is_sideways and (25.0 <= rsi_1h_now <= 42.0):
         signal_type = "PA_SIDEWAYS"
-    elif is_uptrend and (30.0 <= rsi_1h_now <= 40.0):
+    elif is_uptrend and (30.0 <= rsi_1h_now <= 42.0):
         signal_type = "PA_UPTREND"
 
     if not signal_type:
@@ -1034,7 +1021,7 @@ def dashboard() -> str:
 
     <div class="box">
       <div class="box-header">
-        <h2 class="title-pa">Dabba 3: PRICE ACTION (Sideways 1H RSI 25–40 &bull; Uptrend 1H RSI 30–40 &bull; Strict 30m RSI &gt; 1H RSI)</h2>
+        <h2 class="title-pa">Dabba 3: PRICE ACTION (Sideways 1H RSI 25–42 &bull; Uptrend 1H RSI 30–42 &bull; 30m RSI &gt; 1H RSI)</h2>
         <div class="controls">
           <button id="btnPaStart" class="btn-start" onclick="controlBox('pa', 'start')">Start Price Action</button>
           <button id="btnPaStop" class="btn-stop" onclick="controlBox('pa', 'stop')" disabled>Stop Price Action</button>
@@ -1143,7 +1130,7 @@ def dashboard() -> str:
           document.getElementById('paRows'),
           document.getElementById('btnPaStart'),
           document.getElementById('btnPaStop'),
-          'Scanning all Spot USDT coins for PRICE ACTION (Sideways 25-40 & Uptrend 30-40)...',
+          'Scanning all Spot USDT coins for PRICE ACTION (Sideways 25-42 & Uptrend 30-42)...',
           'Price Action scanner stopped. Click "Start Price Action" to start.'
         );
       } catch (e) {
