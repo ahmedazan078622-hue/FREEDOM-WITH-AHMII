@@ -242,7 +242,7 @@ def get_all_spot_usdt_symbols(session: requests.Session, base_url: str) -> List[
 def _find_1h_divergence(
     df_1h: pd.DataFrame,
     df_30m: pd.DataFrame,
-    min_bars: int = 4,
+    min_bars: int = 3,
     max_bars: int = 60,
     rsi_min: float = 15.0,
     rsi_max: float = 40.0,
@@ -256,12 +256,14 @@ def _find_1h_divergence(
     rsi_30m_s = calculate_rsi(df_30m["close"], 14)
     ema_200_s = df_1h["close"].ewm(span=200, adjust=False).mean()
 
+    opens = df_1h["open"].to_numpy(dtype=float)
     lows = df_1h["low"].to_numpy(dtype=float)
     highs = df_1h["high"].to_numpy(dtype=float)
     closes = df_1h["close"].to_numpy(dtype=float)
     rsis = rsi_1h_s.to_numpy(dtype=float)
     ema200 = ema_200_s.to_numpy(dtype=float)
 
+    # Current running (live) 1H candle
     live_idx = len(df_1h) - 1
     prev_bar_idx = len(df_1h) - 2
 
@@ -279,12 +281,13 @@ def _find_1h_divergence(
     ):
         return None
 
+    # 1H RSI range (15 - 40) aur current candle par RSI upar mud raha ho
     if not (rsi_min <= live_rsi_1h <= rsi_max):
         return None
-
     if not (live_rsi_1h > prev_bar_rsi):
         return None
 
+    # 30m RSI confirmation: 30m RSI > 1H RSI aur upar ja raha ho
     if not (
         rsi_30m_now > live_rsi_1h
         and rsi_30m_prev > prev_bar_rsi
@@ -292,14 +295,22 @@ def _find_1h_divergence(
     ):
         return None
 
-    if not (closes[live_idx] > lows[live_idx] and highs[live_idx] >= closes[live_idx]):
+    curr_open = float(opens[live_idx])
+    curr_low = float(lows[live_idx])
+    curr_high = float(highs[live_idx])
+    curr_close = float(closes[live_idx])
+    curr_rsi = live_rsi_1h
+
+    # Current candle wick bounce check:
+    # Price ne low laga kar upar bounce kiya ho (lower wick bani ho aur close low se upar ho)
+    candle_span = curr_high - curr_low
+    lower_wick = min(curr_open, curr_close) - curr_low
+    if candle_span <= 0 or curr_close <= curr_low:
+        return None
+    if lower_wick <= 0 or (lower_wick / candle_span) < 0.15:
         return None
 
-    curr_low = float(lows[live_idx])
-    curr_rsi = live_rsi_1h
-    is_uptrend = closes[live_idx] > ema200[live_idx]
-    price = float(closes[live_idx])
-
+    is_uptrend = curr_close > ema200[live_idx]
     start_idx = max(2, live_idx - max_bars)
     end_idx = live_idx - min_bars
 
@@ -307,6 +318,7 @@ def _find_1h_divergence(
         if np.isnan(rsis[prev_idx]):
             continue
 
+        # Pichla swing low pivot check
         if not (
             lows[prev_idx] <= lows[prev_idx - 1]
             and lows[prev_idx] <= lows[prev_idx - 2]
@@ -325,16 +337,18 @@ def _find_1h_divergence(
 
         bar_diff = int(live_idx - prev_idx)
 
+        # 1) REGULAR BULLISH DIVERGENCE (Live Current Candle):
+        # Current candle ne Lower Low banaya + wick de kar upar ja rahi hai + RSI Higher Low bana kar upar ja raha hai
         price_drop_pct = (prev_low - curr_low) / prev_low
         rsi_gain = curr_rsi - prev_rsi
         clean_price_reg = float(np.min(between_lows)) > curr_low
         clean_rsi_reg = float(np.min(between_rsis)) >= (prev_rsi - 0.3)
 
-        if clean_price_reg and clean_rsi_reg and price_drop_pct >= 0.003 and rsi_gain >= 2.0:
+        if clean_price_reg and clean_rsi_reg and price_drop_pct >= 0.002 and rsi_gain >= 1.5:
             return {
                 "type": "REGULAR_BULLISH",
                 "timeframe": "60",
-                "price": f"{price:.8f}".rstrip("0").rstrip("."),
+                "price": f"{curr_close:.8f}".rstrip("0").rstrip("."),
                 "rsi_now": f"{live_rsi_1h:.1f}",
                 "rsi_bottom": f"{curr_rsi:.1f}",
                 "rsi_prev": f"{prev_rsi:.1f}",
@@ -344,17 +358,19 @@ def _find_1h_divergence(
                 "candles": bar_diff,
             }
 
+        # 2) HIDDEN BULLISH DIVERGENCE (Live Current Candle in Uptrend):
+        # Current candle ne Higher Low + wick bounce banaya aur RSI Lower Low bana kar upar mud gaya
         if is_uptrend and (25.0 <= curr_rsi <= rsi_max):
             price_higher_pct = (curr_low - prev_low) / prev_low
             rsi_drop = prev_rsi - curr_rsi
             clean_price_hid = float(np.min(between_lows)) >= prev_low
             clean_rsi_hid = float(np.max(between_rsis)) <= (prev_rsi + 0.3)
 
-            if clean_price_hid and clean_rsi_hid and price_higher_pct >= 0.003 and rsi_drop >= 2.0:
+            if clean_price_hid and clean_rsi_hid and price_higher_pct >= 0.002 and rsi_drop >= 1.5:
                 return {
                     "type": "HIDDEN_BULLISH",
                     "timeframe": "60",
-                    "price": f"{price:.8f}".rstrip("0").rstrip("."),
+                    "price": f"{curr_close:.8f}".rstrip("0").rstrip("."),
                     "rsi_now": f"{live_rsi_1h:.1f}",
                     "rsi_bottom": f"{curr_rsi:.1f}",
                     "rsi_prev": f"{prev_rsi:.1f}",
