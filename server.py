@@ -506,34 +506,28 @@ def _find_price_action(
     if not (rsi_30m_now > rsi_1h_now):
         return None
 
-    if not (rsi_1h_now > rsi_1h_prev):
-        return None
-
     low_now = float(df_1h["low"].iloc[-1])
     close_now = float(df_1h["close"].iloc[-1])
     low_prev = float(df_1h["low"].iloc[-2])
     ema50_now = float(ema50_1h_s.iloc[-1])
     ema50_prev = float(ema50_1h_s.iloc[-2])
 
-    if not (close_now > low_now) or ema50_now <= 0:
+    if close_now <= 0 or ema50_now <= 0:
         return None
 
     recent_highs = df_1h["high"].iloc[-21:-1].to_numpy(dtype=float)
     recent_lows = df_1h["low"].iloc[-21:-1].to_numpy(dtype=float)
+    if len(recent_highs) == 0 or len(recent_lows) == 0:
+        return None
+
     range_high = float(np.max(recent_highs))
     range_low = float(np.min(recent_lows))
-    range_span = range_high - range_low
-    range_pct = range_span / max(close_now, 1e-9)
+    range_pct = (range_high - range_low) / close_now
     ema_dist_pct = abs(close_now - ema50_now) / ema50_now
 
-    pos_in_range = (close_now - range_low) / range_span if range_span > 0 else 1.0
-
-    # Sideways mein green candle zaroori nahi (red par bhi aa sakta hai); 1H RSI 25-40
-    is_sideways = (
-        (range_pct <= 0.08)
-        and (ema_dist_pct <= 0.03)
-        and (pos_in_range <= 0.45)
-    )
+    # Sideways: market sideways ho + 1H RSI 25-40 + 30m RSI > 1H RSI
+    is_sideways = (range_pct <= 0.08) and (ema_dist_pct <= 0.04)
+    # Uptrend: trend up ho + 1H RSI 30-40 + 30m RSI > 1H RSI
     is_uptrend = (close_now > ema50_now) and (ema50_now >= ema50_prev)
 
     signal_type: Optional[str] = None
@@ -555,7 +549,7 @@ def _find_price_action(
         "rsi_30m": f"{rsi_30m_now:.1f}",
         "low_now": f"{low_now:.8f}".rstrip("0").rstrip("."),
         "low_prev": f"{low_prev:.8f}".rstrip("0").rstrip("."),
-        "candles": 1,
+        "candles": 20 if signal_type == "PA_SIDEWAYS" else 1,
     }
 
 
