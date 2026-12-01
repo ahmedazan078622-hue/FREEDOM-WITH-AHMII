@@ -4,7 +4,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -181,13 +181,12 @@ def get_all_spot_usdt_symbols(session: requests.Session, base_url: str) -> List[
 
 
 def _segments_intersect(
-    p1: tuple[float, float],
-    p2: tuple[float, float],
-    q1: tuple[float, float],
-    q2: tuple[float, float],
+    p1: Tuple[float, float],
+    p2: Tuple[float, float],
+    q1: Tuple[float, float],
+    q2: Tuple[float, float],
 ) -> bool:
-    """Check if segment p1-p2 intersects segment q1-q2."""
-    def orient(a: tuple[float, float], b: tuple[float, float], c: tuple[float, float]) -> float:
+    def orient(a: Tuple[float, float], b: Tuple[float, float], c: Tuple[float, float]) -> float:
         return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
 
     o1 = orient(p1, p2, q1)
@@ -207,10 +206,6 @@ def _is_clean_price_trendline(
     y1: float,
     y2: float,
 ) -> bool:
-    """
-    Check karta hai ke idx1 se idx2 tak price trendline (y1 -> y2) shaffaf rahe:
-    darmiyani kisi candle ki body trendline ko touch ya cross na kare (wick allowed).
-    """
     if idx2 - idx1 < 2:
         return True
 
@@ -244,10 +239,6 @@ def _is_clean_rsi_trendline(
     r1: float,
     r2: float,
 ) -> bool:
-    """
-    Check karta hai ke idx1 se idx2 tak RSI trendline (r1 -> r2) unbroken rahe:
-    darmiyani RSI line trendline ko tod kar neeche cross na kare.
-    """
     if idx2 - idx1 < 2:
         return True
 
@@ -635,4 +626,4 @@ if __name__ == "__main__":
     import uvicorn
 
     port = int(os.getenv("PORT", "8000"))
-    uvicorn.run("server:app", host="0.0.0.0", port=port)
+    uvicorn.run(app, host="0.0.0.0", port=port)
