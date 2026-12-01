@@ -34,7 +34,7 @@ BLOCKED_BASES = {
 }
 LEVERAGE_SUFFIX_RE = re.compile(r"(UP|DOWN|BULL|BEAR|\d+[LS])$", re.IGNORECASE)
 
-app = FastAPI(title="Freedom With Ahmii - Triple Spot USDT Scanners")
+app = FastAPI(title="Freedom With Ahmii - 1H Bullish Divergence Scanner")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -43,12 +43,7 @@ app.add_middleware(
 )
 
 _stop_div = threading.Event()
-_stop_v1 = threading.Event()
-_stop_pa = threading.Event()
-
 _thread_div: Optional[threading.Thread] = None
-_thread_v1: Optional[threading.Thread] = None
-_thread_pa: Optional[threading.Thread] = None
 
 _control_lock = threading.Lock()
 _state_lock = threading.Lock()
@@ -58,30 +53,10 @@ _cached_symbols: List[str] = []
 _cached_symbols_ts: float = 0.0
 
 _div_signals_map: Dict[str, Dict[str, Any]] = {}
-_v1_signals_map: Dict[str, Dict[str, Any]] = {}
-_pa_signals_map: Dict[str, Dict[str, Any]] = {}
 
 _div_status: Dict[str, Any] = {
     "is_running": False,
     "last_scan_pkt": "Stopped (Click 'Start Divergence')",
-    "scanned_pairs": 0,
-    "total_pairs": 0,
-    "total_signals": 0,
-    "market": MARKET_TYPE,
-}
-
-_v1_status: Dict[str, Any] = {
-    "is_running": False,
-    "last_scan_pkt": "Stopped (Click 'Start Scanner V1')",
-    "scanned_pairs": 0,
-    "total_pairs": 0,
-    "total_signals": 0,
-    "market": MARKET_TYPE,
-}
-
-_pa_status: Dict[str, Any] = {
-    "is_running": False,
-    "last_scan_pkt": "Stopped (Click 'Start Price Action')",
     "scanned_pairs": 0,
     "total_pairs": 0,
     "total_signals": 0,
@@ -115,40 +90,6 @@ def calculate_rsi(series: pd.Series, period: int = 14) -> pd.Series:
     rs = avg_gain / avg_loss.replace(0, np.nan)
     rsi = 100.0 - (100.0 / (1.0 + rs))
     return rsi.fillna(50.0)
-
-
-def calculate_smoothed_heikin_ashi(df: pd.DataFrame, smooth_len: int = 10) -> pd.DataFrame:
-    s_open = df["open"].ewm(span=smooth_len, adjust=False).mean()
-    s_high = df["high"].ewm(span=smooth_len, adjust=False).mean()
-    s_low = df["low"].ewm(span=smooth_len, adjust=False).mean()
-    s_close = df["close"].ewm(span=smooth_len, adjust=False).mean()
-
-    ha_close = (s_open + s_high + s_low + s_close) / 4.0
-
-    o_arr = s_open.to_numpy(dtype=float)
-    c_arr = ha_close.to_numpy(dtype=float)
-    n = len(df)
-    ha_open = np.zeros(n, dtype=float)
-    if n > 0:
-        ha_open[0] = (o_arr[0] + c_arr[0]) / 2.0
-        for i in range(1, n):
-            ha_open[i] = (ha_open[i - 1] + c_arr[i - 1]) / 2.0
-
-    ha_open_s = pd.Series(ha_open, index=df.index)
-    ha_close_s = pd.Series(c_arr, index=df.index)
-    ha_high_s = pd.concat([s_high, ha_open_s, ha_close_s], axis=1).max(axis=1)
-    ha_low_s = pd.concat([s_low, ha_open_s, ha_close_s], axis=1).min(axis=1)
-
-    return pd.DataFrame(
-        {
-            "ha_open": ha_open_s,
-            "ha_high": ha_high_s,
-            "ha_low": ha_low_s,
-            "ha_close": ha_close_s,
-            "is_green": ha_close_s > ha_open_s,
-        },
-        index=df.index,
-    )
 
 
 def fetch_klines(
@@ -257,17 +198,87 @@ def _segments_intersect(
     return (o1 * o2 < 0) and (o3 * o4 < 0)
 
 
+def _is_clean_price_trendline(
+    opens: np.ndarray,
+    closes: np.ndarray,
+    lows: np.ndarray,
+    idx1: int,
+    idx2: int,
+    y1: float,
+    y2: float,
+) -> bool:
+    """
+    Check karta hai ke idx1 se idx2 tak price trendline (y1 -> y2) shaffaf rahe:
+    darmiyani kisi candle ki body trendline ko touch ya cross na kare (wick allowed).
+    """
+    if idx2 - idx1 < 2:
+        return True
+
+    span = float(idx2 - idx1)
+    for i in range(idx1 + 1, idx2):
+        t = (i - idx1) / span
+        if lows[i] < y2:
+            return False
+
+        line_price_i = y1 + (y2 - y1) * t
+        body_bot_i = min(opens[i], closes[i])
+        body_top_i = max(opens[i], closes[i])
+
+        if body_bot_i <= line_price_i <= body_top_i:
+            return False
+        if _segments_intersect(
+            (float(i - 1), float(closes[i - 1])),
+            (float(i), float(closes[i])),
+            (float(idx1), y1),
+            (float(idx2), y2),
+        ):
+            return False
+
+    return True
+
+
+def _is_clean_rsi_trendline(
+    rsi_series: np.ndarray,
+    idx1: int,
+    idx2: int,
+    r1: float,
+    r2: float,
+) -> bool:
+    """
+    Check karta hai ke idx1 se idx2 tak RSI trendline (r1 -> r2) unbroken rahe:
+    darmiyani RSI line trendline ko tod kar neeche cross na kare.
+    """
+    if idx2 - idx1 < 2:
+        return True
+
+    span = float(idx2 - idx1)
+    for i in range(idx1 + 1, idx2):
+        t = (i - idx1) / span
+        line_rsi_i = r1 + (r2 - r1) * t
+        if np.isnan(rsi_series[i]) or rsi_series[i] < (line_rsi_i - 0.3):
+            return False
+        if _segments_intersect(
+            (float(i - 1), float(rsi_series[i - 1])),
+            (float(i), float(rsi_series[i])),
+            (float(idx1), r1),
+            (float(idx2), r2),
+        ):
+            return False
+
+    return True
+
+
 def _find_1h_divergence(
     df_1h: pd.DataFrame,
     df_30m: pd.DataFrame,
-    min_bars: int = 4,
+    min_bars: int = 3,
     max_bars: int = 200,
     rsi_min: float = 25.0,
     rsi_max: float = 40.0,
 ) -> Optional[Dict[str, Any]]:
-    if df_1h is None or df_1h.empty or len(df_1h) < 60:
+    if df_1h is None or df_1h.empty or len(df_1h) < 30:
         return None
-    if df_30m is None or df_30m.empty or len(df_30m) < 25:
+    if df_30m is None or df_30m.empty or len(df_30m) < 20:
         return None
 
     rsi_1h_s = calculate_rsi(df_1h["close"], 14)
@@ -284,273 +295,56 @@ def _find_1h_divergence(
     curr_low = float(lows[live_idx])
     curr_close = float(closes[live_idx])
     curr_rsi = float(rsis[live_idx])
-    prev_bar_rsi = float(rsis[live_idx - 1])
 
-    if np.isnan(curr_rsi) or np.isnan(prev_bar_rsi) or np.isnan(rsi_30m_now):
+    if np.isnan(curr_rsi) or np.isnan(rsi_30m_now):
         return None
 
-    # 1) Current 1H RSI 25 se 40 ke darmiyan + 30m RSI > 1H RSI
+    # 1) 1H RSI 25 se 40 ke darmiyan + 30m RSI > 1H RSI
     if not (rsi_min <= curr_rsi <= rsi_max):
         return None
     if not (rsi_30m_now > curr_rsi):
         return None
 
-    # 2) Live candle low bana kar wick de kar upar ja rahi ho + RSI bhi upar move kar raha ho
-    if not (curr_close > curr_low):
-        return None
-    if not (curr_rsi > prev_bar_rsi):
-        return None
-
-    # 3) Higher low ke baad agli movement par foran trigger (zyada door nikal jane se pehle)
-    recent_rsi_slice = rsis[max(2, live_idx - 3) : live_idx]
-    if np.any(np.isnan(recent_rsi_slice)):
-        return None
-    hl_rsi = float(np.min(recent_rsi_slice))
-    if not (curr_rsi > hl_rsi and (curr_rsi - hl_rsi) <= 2.5):
-        return None
-
-    start_idx = max(2, live_idx - max_bars)
+    start_idx = max(1, live_idx - max_bars)
     end_idx = live_idx - min_bars
 
     for prev_idx in range(end_idx, start_idx - 1, -1):
         if np.isnan(rsis[prev_idx]):
             continue
 
-        # Swing Low 1 check
-        if not (
-            lows[prev_idx] <= lows[prev_idx - 1]
-            and lows[prev_idx] <= lows[prev_idx - 2]
-            and lows[prev_idx] < lows[prev_idx + 1]
-            and lows[prev_idx] < lows[prev_idx + 2]
-        ):
-            continue
-
         prev_low = float(lows[prev_idx])
         prev_rsi = float(rsis[prev_idx])
 
-        # Price: curr_low < prev_low (sirf neeche wali falling line)
-        # RSI: hl_rsi > prev_rsi & curr_rsi > prev_rsi (higher low bana kar upar move)
-        if not (curr_low < prev_low and hl_rsi > prev_rsi and curr_rsi > prev_rsi):
+        # Local swing low check
+        left_ok = prev_idx == 0 or prev_low <= lows[prev_idx - 1]
+        right_ok = prev_low <= lows[prev_idx + 1]
+        if not (left_ok and right_ok):
             continue
 
-        span = float(live_idx - prev_idx)
-        price_line_ok = True
-        rsi_line_ok = True
+        # 2) Price Lower Low + RSI Higher Low
+        if not (curr_low < prev_low and curr_rsi > prev_rsi):
+            continue
 
-        for i in range(prev_idx + 1, live_idx):
-            t = (i - prev_idx) / span
+        # 3) Shaffaf price trendline aur unbroken RSI trendline
+        if not _is_clean_price_trendline(opens, closes, lows, prev_idx, live_idx, prev_low, curr_low):
+            continue
+        if not _is_clean_rsi_trendline(rsis, prev_idx, live_idx, prev_rsi, curr_rsi):
+            continue
 
-            # Koi darmiyani low curr_low se neeche na jaye
-            if lows[i] < curr_low:
-                price_line_ok = False
-                break
-
-            # Falling price trendline par body touch/cross na kare (wick allowed)
-            line_price_i = prev_low + (curr_low - prev_low) * t
-            body_bot_i = min(opens[i], closes[i])
-            body_top_i = max(opens[i], closes[i])
-
-            if body_bot_i <= line_price_i <= body_top_i:
-                price_line_ok = False
-                break
-            if _segments_intersect(
-                (float(i - 1), float(closes[i - 1])),
-                (float(i), float(closes[i])),
-                (float(prev_idx), prev_low),
-                (float(live_idx), curr_low),
-            ):
-                price_line_ok = False
-                break
-
-            # Clear / unbroken RSI trendline (RSI darmiyan mein line ko torr kar neeche na jaye)
-            line_rsi_i = prev_rsi + (curr_rsi - prev_rsi) * t
-            if np.isnan(rsis[i]) or rsis[i] < (line_rsi_i - 0.3):
-                rsi_line_ok = False
-                break
-            if _segments_intersect(
-                (float(i - 1), float(rsis[i - 1])),
-                (float(i), float(rsis[i])),
-                (float(prev_idx), prev_rsi),
-                (float(live_idx), curr_rsi),
-            ):
-                rsi_line_ok = False
-                break
-
-        if price_line_ok and rsi_line_ok:
-            return {
-                "type": "REGULAR_BULLISH",
-                "timeframe": "60",
-                "price": f"{curr_close:.8f}".rstrip("0").rstrip("."),
-                "rsi_now": f"{curr_rsi:.1f}",
-                "rsi_bottom": f"{hl_rsi:.1f}",
-                "rsi_prev": f"{prev_rsi:.1f}",
-                "rsi_30m": f"{rsi_30m_now:.1f}",
-                "low_now": f"{curr_low:.8f}".rstrip("0").rstrip("."),
-                "low_prev": f"{prev_low:.8f}".rstrip("0").rstrip("."),
-                "candles": int(live_idx - prev_idx),
-            }
+        return {
+            "type": "REGULAR_BULLISH",
+            "timeframe": "60",
+            "price": f"{curr_close:.8f}".rstrip("0").rstrip("."),
+            "rsi_now": f"{curr_rsi:.1f}",
+            "rsi_bottom": f"{curr_rsi:.1f}",
+            "rsi_prev": f"{prev_rsi:.1f}",
+            "rsi_30m": f"{rsi_30m_now:.1f}",
+            "low_now": f"{curr_low:.8f}".rstrip("0").rstrip("."),
+            "low_prev": f"{prev_low:.8f}".rstrip("0").rstrip("."),
+            "candles": int(live_idx - prev_idx),
+        }
 
     return None
-
-
-def _find_scanner_v1(
-    df_1d: pd.DataFrame,
-    df_1h: pd.DataFrame,
-    df_30m: pd.DataFrame,
-) -> Optional[Dict[str, Any]]:
-    if df_1d is None or df_1d.empty or len(df_1d) < 210:
-        return None
-    if df_1h is None or df_1h.empty or len(df_1h) < 210:
-        return None
-    if df_30m is None or df_30m.empty or len(df_30m) < 25:
-        return None
-
-    ema_1d_50 = df_1d["close"].ewm(span=50, adjust=False).mean()
-    ema_1d_200 = df_1d["close"].ewm(span=200, adjust=False).mean()
-
-    close_1d = float(df_1d["close"].iloc[-1])
-    ema50_1d_now = float(ema_1d_50.iloc[-1])
-    ema50_1d_prev = float(ema_1d_50.iloc[-2])
-    ema200_1d_now = float(ema_1d_200.iloc[-1])
-
-    if ema50_1d_now <= 0 or ema200_1d_now <= 0:
-        return None
-    if not (
-        close_1d > ema50_1d_now
-        and ema50_1d_now >= ema200_1d_now
-        and ema50_1d_now > ema50_1d_prev
-    ):
-        return None
-
-    ema_1h_50 = df_1h["close"].ewm(span=50, adjust=False).mean()
-    ema_1h_200 = df_1h["close"].ewm(span=200, adjust=False).mean()
-
-    close_1h = float(df_1h["close"].iloc[-1])
-    ema50_1h_now = float(ema_1h_50.iloc[-1])
-    ema50_1h_prev = float(ema_1h_50.iloc[-2])
-    ema200_1h_now = float(ema_1h_200.iloc[-1])
-
-    if ema50_1h_now <= 0 or ema200_1h_now <= 0:
-        return None
-    if not (
-        close_1h > ema50_1h_now
-        and ema50_1h_now >= ema200_1h_now
-        and ema50_1h_now >= ema50_1h_prev
-    ):
-        return None
-
-    dist_from_ema50_pct = (close_1h - ema50_1h_now) / ema50_1h_now
-    if dist_from_ema50_pct > 0.12:
-        return None
-
-    rsi_1h_s = calculate_rsi(df_1h["close"], 14)
-    rsi_1h_now = float(rsi_1h_s.iloc[-1])
-    rsi_1h_prev = float(rsi_1h_s.iloc[-2])
-
-    if not (54.0 <= rsi_1h_now <= 56.0):
-        return None
-
-    ha_1h = calculate_smoothed_heikin_ashi(df_1h, smooth_len=10)
-    ha_1h_green = bool(ha_1h["is_green"].iloc[-1])
-    if not ha_1h_green:
-        return None
-
-    rsi_30m_s = calculate_rsi(df_30m["close"], 14)
-    rsi_30m_now = float(rsi_30m_s.iloc[-1])
-    ha_30m = calculate_smoothed_heikin_ashi(df_30m, smooth_len=10)
-    ha_30m_green = bool(ha_30m["is_green"].iloc[-1])
-
-    if np.isnan(rsi_1h_now) or np.isnan(rsi_30m_now):
-        return None
-
-    if not (rsi_30m_now > rsi_1h_now and ha_30m_green):
-        return None
-
-    low_prev_1h = float(df_1h["low"].iloc[-2])
-    low_now_1h = float(df_1h["low"].iloc[-1])
-
-    return {
-        "type": "SCANNER_V1",
-        "timeframe": "60",
-        "price": f"{close_1h:.8f}".rstrip("0").rstrip("."),
-        "rsi_now": f"{rsi_1h_now:.1f}",
-        "rsi_bottom": f"{rsi_1h_now:.1f}",
-        "rsi_prev": f"{rsi_1h_prev:.1f}",
-        "rsi_30m": f"{rsi_30m_now:.1f}",
-        "low_now": f"{low_now_1h:.8f}".rstrip("0").rstrip("."),
-        "low_prev": f"{low_prev_1h:.8f}".rstrip("0").rstrip("."),
-        "candles": 1,
-    }
-
-
-def _find_price_action(
-    df_1h: pd.DataFrame,
-    df_30m: pd.DataFrame,
-) -> Optional[Dict[str, Any]]:
-    if df_1h is None or df_1h.empty or len(df_1h) < 60:
-        return None
-    if df_30m is None or df_30m.empty or len(df_30m) < 25:
-        return None
-
-    rsi_1h_s = calculate_rsi(df_1h["close"], 14)
-    rsi_30m_s = calculate_rsi(df_30m["close"], 14)
-    ema50_1h_s = df_1h["close"].ewm(span=50, adjust=False).mean()
-
-    rsi_1h_now = float(rsi_1h_s.iloc[-1])
-    rsi_1h_prev = float(rsi_1h_s.iloc[-2])
-    rsi_30m_now = float(rsi_30m_s.iloc[-1])
-
-    if np.isnan(rsi_1h_now) or np.isnan(rsi_1h_prev) or np.isnan(rsi_30m_now):
-        return None
-
-    if not (rsi_30m_now > rsi_1h_now):
-        return None
-
-    low_now = float(df_1h["low"].iloc[-1])
-    close_now = float(df_1h["close"].iloc[-1])
-    low_prev = float(df_1h["low"].iloc[-2])
-    ema50_now = float(ema50_1h_s.iloc[-1])
-    ema50_prev = float(ema50_1h_s.iloc[-2])
-
-    if close_now <= 0 or ema50_now <= 0:
-        return None
-
-    recent_highs = df_1h["high"].iloc[-21:-1].to_numpy(dtype=float)
-    recent_lows = df_1h["low"].iloc[-21:-1].to_numpy(dtype=float)
-    if len(recent_highs) == 0 or len(recent_lows) == 0:
-        return None
-
-    range_high = float(np.max(recent_highs))
-    range_low = float(np.min(recent_lows))
-    range_pct = (range_high - range_low) / close_now
-    ema_dist_pct = abs(close_now - ema50_now) / ema50_now
-
-    # Sideways: market sideways ho + 1H RSI 25-40 + 30m RSI > 1H RSI
-    is_sideways = (range_pct <= 0.08) and (ema_dist_pct <= 0.04)
-    # Uptrend: trend up ho + 1H RSI 30-40 + 30m RSI > 1H RSI
-    is_uptrend = (close_now > ema50_now) and (ema50_now >= ema50_prev)
-
-    signal_type: Optional[str] = None
-    if is_sideways and (25.0 <= rsi_1h_now <= 40.0):
-        signal_type = "PA_SIDEWAYS"
-    elif is_uptrend and (30.0 <= rsi_1h_now <= 40.0):
-        signal_type = "PA_UPTREND"
-
-    if not signal_type:
-        return None
-
-    return {
-        "type": signal_type,
-        "timeframe": "60",
-        "price": f"{close_now:.8f}".rstrip("0").rstrip("."),
-        "rsi_now": f"{rsi_1h_now:.1f}",
-        "rsi_bottom": f"{rsi_1h_now:.1f}",
-        "rsi_prev": f"{rsi_1h_prev:.1f}",
-        "rsi_30m": f"{rsi_30m_now:.1f}",
-        "low_now": f"{low_now:.8f}".rstrip("0").rstrip("."),
-        "low_prev": f"{low_prev:.8f}".rstrip("0").rstrip("."),
-        "candles": 20 if signal_type == "PA_SIDEWAYS" else 1,
-    }
 
 
 def _scan_div_one_symbol(symbol: str, base_url: str) -> Optional[Dict[str, Any]]:
@@ -563,56 +357,6 @@ def _scan_div_one_symbol(symbol: str, base_url: str) -> Optional[Dict[str, Any]]
         time.sleep(0.05)
         df_30m = fetch_klines(session, symbol, "30m", base_url, limit=100)
         sig = _find_1h_divergence(df_1h, df_30m)
-        if not sig:
-            return None
-        now_dt = datetime.now(timezone.utc)
-        sig["symbol"] = symbol
-        sig["market"] = MARKET_TYPE
-        sig["detected_at"] = format_pkt_time(now_dt)
-        sig["created_ts"] = now_dt.timestamp()
-        return sig
-    except Exception:
-        return None
-    finally:
-        session.close()
-
-
-def _scan_v1_one_symbol(symbol: str, base_url: str) -> Optional[Dict[str, Any]]:
-    if _stop_v1.is_set() or not is_allowed_spot_usdt_symbol(symbol):
-        return None
-    session = requests.Session()
-    session.headers.update({"User-Agent": "FreedomWithAhmiiScanner/1.0"})
-    try:
-        df_1d = fetch_klines(session, symbol, "1d", base_url, limit=250)
-        time.sleep(0.05)
-        df_1h = fetch_klines(session, symbol, "1h", base_url, limit=250)
-        time.sleep(0.05)
-        df_30m = fetch_klines(session, symbol, "30m", base_url, limit=100)
-        sig = _find_scanner_v1(df_1d, df_1h, df_30m)
-        if not sig:
-            return None
-        now_dt = datetime.now(timezone.utc)
-        sig["symbol"] = symbol
-        sig["market"] = MARKET_TYPE
-        sig["detected_at"] = format_pkt_time(now_dt)
-        sig["created_ts"] = now_dt.timestamp()
-        return sig
-    except Exception:
-        return None
-    finally:
-        session.close()
-
-
-def _scan_pa_one_symbol(symbol: str, base_url: str) -> Optional[Dict[str, Any]]:
-    if _stop_pa.is_set() or not is_allowed_spot_usdt_symbol(symbol):
-        return None
-    session = requests.Session()
-    session.headers.update({"User-Agent": "FreedomWithAhmiiScanner/1.0"})
-    try:
-        df_1h = fetch_klines(session, symbol, "1h", base_url, limit=100)
-        time.sleep(0.05)
-        df_30m = fetch_klines(session, symbol, "30m", base_url, limit=100)
-        sig = _find_price_action(df_1h, df_30m)
         if not sig:
             return None
         now_dt = datetime.now(timezone.utc)
@@ -682,121 +426,9 @@ def _div_loop() -> None:
         _div_status["last_scan_pkt"] = "Stopped"
 
 
-def _v1_loop() -> None:
-    setup_session = requests.Session()
-    setup_session.headers.update({"User-Agent": "FreedomWithAhmiiScanner/1.0"})
-
-    while not _stop_v1.is_set():
-        try:
-            symbols = get_all_spot_usdt_symbols(setup_session, BASE_URL)
-            with _state_lock:
-                _v1_status["total_pairs"] = len(symbols)
-                _v1_status["scanned_pairs"] = 0
-                _v1_status["last_scan_pkt"] = f"Scanning {len(symbols)} Spot USDT pairs..."
-
-            completed_count = 0
-            with ThreadPoolExecutor(max_workers=SCAN_WORKERS) as executor:
-                futures = {
-                    executor.submit(_scan_v1_one_symbol, sym, BASE_URL): sym
-                    for sym in symbols
-                }
-                for fut in as_completed(futures):
-                    if _stop_v1.is_set():
-                        break
-                    res = fut.result()
-                    if res:
-                        key = f"{res['symbol']}:{res['type']}"
-                        with _state_lock:
-                            _v1_signals_map[key] = res
-                            _v1_status["total_signals"] = len(_v1_signals_map)
-                    completed_count += 1
-                    if completed_count % 10 == 0 or completed_count == len(symbols):
-                        with _state_lock:
-                            _v1_status["scanned_pairs"] = completed_count
-                            _v1_status["total_signals"] = len(_v1_signals_map)
-                    time.sleep(0.08)
-
-            if not _stop_v1.is_set():
-                now_pkt = format_pkt_time(datetime.now(timezone.utc))
-                with _state_lock:
-                    _v1_status["last_scan_pkt"] = f"Cycle done ({now_pkt}) — waiting {SCAN_INTERVAL_SEC}s..."
-                    _v1_status["scanned_pairs"] = len(symbols)
-                    _v1_status["total_pairs"] = len(symbols)
-                    _v1_status["total_signals"] = len(_v1_signals_map)
-
-        except Exception as exc:
-            with _state_lock:
-                _v1_status["last_scan_pkt"] = f"Error: {exc}"
-
-        if SCAN_INTERVAL_SEC > 0 and not _stop_v1.is_set():
-            _stop_v1.wait(SCAN_INTERVAL_SEC)
-
-    setup_session.close()
-    with _state_lock:
-        _v1_status["is_running"] = False
-        _v1_status["last_scan_pkt"] = "Stopped"
-
-
-def _pa_loop() -> None:
-    setup_session = requests.Session()
-    setup_session.headers.update({"User-Agent": "FreedomWithAhmiiScanner/1.0"})
-
-    while not _stop_pa.is_set():
-        try:
-            symbols = get_all_spot_usdt_symbols(setup_session, BASE_URL)
-            with _state_lock:
-                _pa_status["total_pairs"] = len(symbols)
-                _pa_status["scanned_pairs"] = 0
-                _pa_status["last_scan_pkt"] = f"Scanning {len(symbols)} Spot USDT pairs..."
-
-            completed_count = 0
-            with ThreadPoolExecutor(max_workers=SCAN_WORKERS) as executor:
-                futures = {
-                    executor.submit(_scan_pa_one_symbol, sym, BASE_URL): sym
-                    for sym in symbols
-                }
-                for fut in as_completed(futures):
-                    if _stop_pa.is_set():
-                        break
-                    res = fut.result()
-                    if res:
-                        key = f"{res['symbol']}:{res['type']}"
-                        with _state_lock:
-                            _pa_signals_map[key] = res
-                            _pa_status["total_signals"] = len(_pa_signals_map)
-                    completed_count += 1
-                    if completed_count % 10 == 0 or completed_count == len(symbols):
-                        with _state_lock:
-                            _pa_status["scanned_pairs"] = completed_count
-                            _pa_status["total_signals"] = len(_pa_signals_map)
-                    time.sleep(0.08)
-
-            if not _stop_pa.is_set():
-                now_pkt = format_pkt_time(datetime.now(timezone.utc))
-                with _state_lock:
-                    _pa_status["last_scan_pkt"] = f"Cycle done ({now_pkt}) — waiting {SCAN_INTERVAL_SEC}s..."
-                    _pa_status["scanned_pairs"] = len(symbols)
-                    _pa_status["total_pairs"] = len(symbols)
-                    _pa_status["total_signals"] = len(_pa_signals_map)
-
-        except Exception as exc:
-            with _state_lock:
-                _pa_status["last_scan_pkt"] = f"Error: {exc}"
-
-        if SCAN_INTERVAL_SEC > 0 and not _stop_pa.is_set():
-            _stop_pa.wait(SCAN_INTERVAL_SEC)
-
-    setup_session.close()
-    with _state_lock:
-        _pa_status["is_running"] = False
-        _pa_status["last_scan_pkt"] = "Stopped"
-
-
 @app.on_event("shutdown")
 def on_shutdown() -> None:
     _stop_div.set()
-    _stop_v1.set()
-    _stop_pa.set()
 
 
 @app.post("/api/div/start")
@@ -834,84 +466,12 @@ def clear_div() -> JSONResponse:
     return JSONResponse({"ok": True, "message": "Divergence signals cleared"})
 
 
-@app.post("/api/v1/start")
-def start_v1() -> JSONResponse:
-    global _thread_v1
-    with _control_lock:
-        if _thread_v1 is not None and _thread_v1.is_alive():
-            return JSONResponse({"ok": True, "message": "Scanner V1 already running"})
-        _stop_v1.clear()
-        with _state_lock:
-            _v1_status["is_running"] = True
-            _v1_status["scanned_pairs"] = 0
-            _v1_status["total_pairs"] = 0
-            _v1_status["last_scan_pkt"] = "Starting Scanner V1..."
-        _thread_v1 = threading.Thread(target=_v1_loop, daemon=True)
-        _thread_v1.start()
-    return JSONResponse({"ok": True, "message": "Scanner V1 started"})
-
-
-@app.post("/api/v1/stop")
-def stop_v1() -> JSONResponse:
-    with _control_lock:
-        _stop_v1.set()
-        with _state_lock:
-            _v1_status["is_running"] = False
-            _v1_status["last_scan_pkt"] = "Stopping..."
-    return JSONResponse({"ok": True, "message": "Scanner V1 stopped"})
-
-
-@app.post("/api/v1/clear")
-def clear_v1() -> JSONResponse:
-    with _state_lock:
-        _v1_signals_map.clear()
-        _v1_status["total_signals"] = 0
-    return JSONResponse({"ok": True, "message": "Scanner V1 signals cleared"})
-
-
-@app.post("/api/pa/start")
-def start_pa() -> JSONResponse:
-    global _thread_pa
-    with _control_lock:
-        if _thread_pa is not None and _thread_pa.is_alive():
-            return JSONResponse({"ok": True, "message": "Price Action scanner already running"})
-        _stop_pa.clear()
-        with _state_lock:
-            _pa_status["is_running"] = True
-            _pa_status["scanned_pairs"] = 0
-            _pa_status["total_pairs"] = 0
-            _pa_status["last_scan_pkt"] = "Starting Price Action scan..."
-        _thread_pa = threading.Thread(target=_pa_loop, daemon=True)
-        _thread_pa.start()
-    return JSONResponse({"ok": True, "message": "Price Action scanner started"})
-
-
-@app.post("/api/pa/stop")
-def stop_pa() -> JSONResponse:
-    with _control_lock:
-        _stop_pa.set()
-        with _state_lock:
-            _pa_status["is_running"] = False
-            _pa_status["last_scan_pkt"] = "Stopping..."
-    return JSONResponse({"ok": True, "message": "Price Action scanner stopped"})
-
-
-@app.post("/api/pa/clear")
-def clear_pa() -> JSONResponse:
-    with _state_lock:
-        _pa_signals_map.clear()
-        _pa_status["total_signals"] = 0
-    return JSONResponse({"ok": True, "message": "Price Action signals cleared"})
-
-
 @app.get("/health")
 def health() -> Dict[str, Any]:
     with _state_lock:
         return {
             "ok": True,
             "divergence": dict(_div_status),
-            "v1": dict(_v1_status),
-            "price_action": dict(_pa_status),
         }
 
 
@@ -923,21 +483,9 @@ def api_signals() -> JSONResponse:
             key=lambda x: x.get("created_ts", 0.0),
             reverse=True,
         )
-        v1_list = sorted(
-            _v1_signals_map.values(),
-            key=lambda x: x.get("created_ts", 0.0),
-            reverse=True,
-        )
-        pa_list = sorted(
-            _pa_signals_map.values(),
-            key=lambda x: x.get("created_ts", 0.0),
-            reverse=True,
-        )
         return JSONResponse(
             content={
                 "divergence": {"status": dict(_div_status), "signals": div_list},
-                "v1": {"status": dict(_v1_status), "signals": v1_list},
-                "price_action": {"status": dict(_pa_status), "signals": pa_list},
             }
         )
 
@@ -949,7 +497,7 @@ def dashboard() -> str:
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Freedom With Ahmii — Triple Spot USDT Scanners</title>
+  <title>Freedom With Ahmii — 1H Bullish Divergence Scanner</title>
   <style>
     body { font-family: system-ui, -apple-system, sans-serif; background: #0b0f19; color: #e5e7eb; margin: 0; padding: 18px; }
     .wrap { max-width: 1200px; margin: 0 auto; display: flex; flex-direction: column; gap: 24px; }
@@ -957,8 +505,6 @@ def dashboard() -> str:
     .box-header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 12px; }
     h2 { font-size: 1.12rem; margin: 0; }
     .title-div { color: #38bdf8; }
-    .title-v1 { color: #fbbf24; }
-    .title-pa { color: #34d399; }
     .controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
     button { border: none; padding: 8px 14px; border-radius: 8px; font-weight: 700; cursor: pointer; font-size: 0.84rem; transition: 0.2s; }
     .btn-start { background: #10b981; color: #052e16; }
@@ -975,10 +521,6 @@ def dashboard() -> str:
     th { background: #1f2937; color: #93c5fd; font-weight: 600; }
     .badge { padding: 3px 7px; border-radius: 6px; font-size: 0.75rem; font-weight: 700; }
     .reg { background: #064e3b; color: #6ee7b7; }
-    .hid { background: #1e3a8a; color: #93c5fd; }
-    .v1 { background: #78350f; color: #fde68a; }
-    .pa-side { background: #1e3a8a; color: #bae6fd; }
-    .pa-up { background: #065f46; color: #a7f3d0; }
     .candles-pill { background: #1f2937; color: #fbbf24; padding: 2px 7px; border-radius: 6px; font-weight: 600; font-size: 0.78rem; }
     .sym-link { color: #f8fafc; text-decoration: none; font-weight: 700; }
     .sym-link:hover { color: #38bdf8; text-decoration: underline; }
@@ -989,7 +531,7 @@ def dashboard() -> str:
   <div class="wrap">
     <div class="box">
       <div class="box-header">
-        <h2 class="title-div">Dabba 1: 1H Bullish Divergence (4–200 Candles &bull; Wick Rejection &bull; Clear RSI Higher Low 25–40 &bull; 30m RSI &gt; 1H RSI)</h2>
+        <h2 class="title-div">1H Bullish Divergence (Clean Price &amp; RSI Trendlines &bull; 1H RSI 25–40 &bull; 30m RSI &gt; 1H RSI)</h2>
         <div class="controls">
           <button id="btnDivStart" class="btn-start" onclick="controlBox('div', 'start')">Start Divergence</button>
           <button id="btnDivStop" class="btn-stop" onclick="controlBox('div', 'stop')" disabled>Stop Divergence</button>
@@ -1009,59 +551,12 @@ def dashboard() -> str:
         </tbody>
       </table>
     </div>
-
-    <div class="box">
-      <div class="box-header">
-        <h2 class="title-v1">Dabba 2: SCANNER V1 (1D &amp; 1H Trend UP &bull; 1H &amp; 30m Smoothed HA Green &bull; 1H RSI 54–56 &bull; 30m RSI &gt; 1H RSI)</h2>
-        <div class="controls">
-          <button id="btnV1Start" class="btn-start" onclick="controlBox('v1', 'start')">Start Scanner V1</button>
-          <button id="btnV1Stop" class="btn-stop" onclick="controlBox('v1', 'stop')" disabled>Stop Scanner V1</button>
-          <button id="btnV1Clear" class="btn-clear" onclick="clearBox('v1')">Clear Scanner V1</button>
-        </div>
-      </div>
-      <div class="meta" id="v1Status">Loading Scanner V1 status...</div>
-      <table>
-        <thead>
-          <tr>
-            <th>Symbol</th><th>Type</th><th>Price</th><th>1H RSI (Prev &rarr; Now)</th>
-            <th>30m RSI</th><th>Lows (Prev &rarr; Now)</th><th>Candles</th><th>Detected (PKT)</th>
-          </tr>
-        </thead>
-        <tbody id="v1Rows">
-          <tr><td colspan="8" class="empty">Click "Start Scanner V1" to scan all Spot USDT coins.</td></tr>
-        </tbody>
-      </table>
-    </div>
-
-    <div class="box">
-      <div class="box-header">
-        <h2 class="title-pa">Dabba 3: PRICE ACTION (Sideways Range &le;8% &amp; RSI 25–40 &bull; Uptrend RSI 30–40 &bull; 30m RSI &gt; 1H RSI)</h2>
-        <div class="controls">
-          <button id="btnPaStart" class="btn-start" onclick="controlBox('pa', 'start')">Start Price Action</button>
-          <button id="btnPaStop" class="btn-stop" onclick="controlBox('pa', 'stop')" disabled>Stop Price Action</button>
-          <button id="btnPaClear" class="btn-clear" onclick="clearBox('pa')">Clear Price Action</button>
-        </div>
-      </div>
-      <div class="meta" id="paStatus">Loading Price Action scanner status...</div>
-      <table>
-        <thead>
-          <tr>
-            <th>Symbol</th><th>Type</th><th>Price</th><th>1H RSI (Prev &rarr; Now)</th>
-            <th>30m RSI</th><th>Lows (Prev &rarr; Now)</th><th>Candles</th><th>Detected (PKT)</th>
-          </tr>
-        </thead>
-        <tbody id="paRows">
-          <tr><td colspan="8" class="empty">Click "Start Price Action" to scan all Spot USDT coins.</td></tr>
-        </tbody>
-      </table>
-    </div>
   </div>
 
   <script>
     async function controlBox(boxKey, action) {
-      ['btnDivStart','btnDivStop','btnV1Start','btnV1Stop','btnPaStart','btnPaStop'].forEach(id => {
-        document.getElementById(id).disabled = true;
-      });
+      document.getElementById('btnDivStart').disabled = true;
+      document.getElementById('btnDivStop').disabled = true;
       try {
         await fetch(`/api/${boxKey}/${action}`, { method: 'POST' });
         await loadAll();
@@ -1097,15 +592,10 @@ def dashboard() -> str:
       }
 
       rowsEl.innerHTML = signals.map(s => {
-        let cls = 'reg';
-        if (s.type === 'SCANNER_V1') cls = 'v1';
-        else if (s.type === 'PA_SIDEWAYS') cls = 'pa-side';
-        else if (s.type === 'PA_UPTREND') cls = 'pa-up';
-        else if (s.type === 'HIDDEN_BULLISH') cls = 'hid';
         const chartUrl = `https://gocharting.com/terminal?ticker=BINANCE:${s.symbol}`;
         return `<tr>
           <td><a class="sym-link" href="${chartUrl}" target="_blank" rel="noopener">${s.symbol} &#8599;</a></td>
-          <td><span class="badge ${cls}">${s.type}</span></td>
+          <td><span class="badge reg">${s.type}</span></td>
           <td>$${s.price}</td>
           <td>${s.rsi_prev} &rarr; <strong>${s.rsi_now}</strong></td>
           <td><strong>${s.rsi_30m}</strong></td>
@@ -1126,31 +616,11 @@ def dashboard() -> str:
           document.getElementById('divRows'),
           document.getElementById('btnDivStart'),
           document.getElementById('btnDivStop'),
-          'Scanning all Spot USDT coins for 1H Bullish Divergence (4–200 Candles • Wick Rejection • Clear RSI 25–40)...',
+          'Scanning all Spot USDT coins for 1H Bullish Divergence (Clean Trendlines • 1H RSI 25–40 • 30m RSI > 1H RSI)...',
           'Divergence scanner stopped. Click "Start Divergence" to start.'
         );
-        renderSection(
-          data.v1,
-          document.getElementById('v1Status'),
-          document.getElementById('v1Rows'),
-          document.getElementById('btnV1Start'),
-          document.getElementById('btnV1Stop'),
-          'Scanning all Spot USDT coins for SCANNER V1...',
-          'Scanner V1 stopped. Click "Start Scanner V1" to start.'
-        );
-        renderSection(
-          data.price_action,
-          document.getElementById('paStatus'),
-          document.getElementById('paRows'),
-          document.getElementById('btnPaStart'),
-          document.getElementById('btnPaStop'),
-          'Scanning all Spot USDT coins for PRICE ACTION (Sideways 25-40 & Uptrend 30-40)...',
-          'Price Action scanner stopped. Click "Start Price Action" to start.'
-        );
       } catch (e) {
-        ['divStatus','v1Status','paStatus'].forEach(id => {
-          document.getElementById(id).textContent = 'Connection error, retrying...';
-        });
+        document.getElementById('divStatus').textContent = 'Connection error, retrying...';
       }
     }
 
