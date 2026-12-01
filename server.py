@@ -275,10 +275,8 @@ def _find_1h_divergence(
 
     if not (rsi_min <= live_rsi_1h <= rsi_max):
         return None
-    if not (live_rsi_1h > prev_bar_rsi):
-        return None
 
-    # Sirf 30m RSI > 1H RSI check hoga (rising shart hata di gayi hai)
+    # 1H rising aur 30m rising dono shartein hata di gayi hain; sirf 30m RSI > 1H RSI check hoga
     if not (rsi_30m_now > live_rsi_1h):
         return None
 
@@ -415,7 +413,7 @@ def _find_scanner_v1(
     if dist_from_ema50_pct > 0.12:
         return None
 
-    # 3) 1H RSI (54 - 56) aur 1H Smoothed HA Green
+    # 3) 1H RSI (54 - 56) aur 1H Smoothed HA Green (1H RSI rising ki koi shart nahi)
     rsi_1h_s = calculate_rsi(df_1h["close"], 14)
     rsi_1h_now = float(rsi_1h_s.iloc[-1])
     rsi_1h_prev = float(rsi_1h_s.iloc[-2])
@@ -428,7 +426,7 @@ def _find_scanner_v1(
     if not ha_1h_green:
         return None
 
-    # 4) 30m RSI > 1H RSI aur 30m Smoothed HA Green (Rising condition removed)
+    # 4) 30m RSI > 1H RSI aur 30m Smoothed HA Green (30m RSI rising ki koi shart nahi)
     rsi_30m_s = calculate_rsi(df_30m["close"], 14)
     rsi_30m_now = float(rsi_30m_s.iloc[-1])
     ha_30m = calculate_smoothed_heikin_ashi(df_30m, smooth_len=10)
@@ -477,7 +475,7 @@ def _find_price_action(
     if np.isnan(rsi_1h_now) or np.isnan(rsi_1h_prev) or np.isnan(rsi_30m_now):
         return None
 
-    # Sirf 30m RSI > 1H RSI check hoga (rising shart hata di gayi hai)
+    # Sirf 30m RSI > 1H RSI check hoga (30m rising shart hata di gayi hai)
     if not (rsi_30m_now > rsi_1h_now):
         return None
 
