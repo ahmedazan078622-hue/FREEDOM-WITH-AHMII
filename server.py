@@ -269,11 +269,9 @@ def _find_1h_divergence(
     if np.isnan(live_rsi_1h) or np.isnan(prev_bar_rsi) or np.isnan(rsi_30m_now):
         return None
 
-    # 1) 1H RSI 25 se 40 ke darmiyan ho
     if not (rsi_min <= live_rsi_1h <= rsi_max):
         return None
 
-    # 2) 30m RSI 1H RSI se zyada ho
     if not (rsi_30m_now > live_rsi_1h):
         return None
 
@@ -288,7 +286,6 @@ def _find_1h_divergence(
         if np.isnan(rsis[prev_idx]):
             continue
 
-        # Swing low detect karein
         if not (
             lows[prev_idx] <= lows[prev_idx - 1]
             and lows[prev_idx] <= lows[prev_idx - 2]
@@ -305,7 +302,6 @@ def _find_1h_divergence(
         if len(between_lows) == 0:
             continue
 
-        # 3) Market pichhle low se neeche ho (curr_low < prev_low) aur RSI pichhle low ke RSI se upar ho (curr_rsi > prev_rsi)
         if curr_low < prev_low and curr_rsi > prev_rsi:
             clean_price = float(np.min(between_lows)) > curr_low
             clean_rsi = float(np.min(between_rsis)) >= (prev_rsi - 0.3)
@@ -338,7 +334,6 @@ def _find_scanner_v1(
     if df_30m is None or df_30m.empty or len(df_30m) < 25:
         return None
 
-    # 1) 1D Uptrend: Price > EMA 50 >= EMA 200 aur EMA 50 upar ja rahi ho
     ema_1d_50 = df_1d["close"].ewm(span=50, adjust=False).mean()
     ema_1d_200 = df_1d["close"].ewm(span=200, adjust=False).mean()
 
@@ -356,7 +351,6 @@ def _find_scanner_v1(
     ):
         return None
 
-    # 2) 1H Uptrend: Price > EMA 50 >= EMA 200, EMA 50 ka slope upar, aur over-extended na ho
     ema_1h_50 = df_1h["close"].ewm(span=50, adjust=False).mean()
     ema_1h_200 = df_1h["close"].ewm(span=200, adjust=False).mean()
 
@@ -378,7 +372,6 @@ def _find_scanner_v1(
     if dist_from_ema50_pct > 0.12:
         return None
 
-    # 3) 1H RSI (54 - 56) aur 1H Smoothed HA Green
     rsi_1h_s = calculate_rsi(df_1h["close"], 14)
     rsi_1h_now = float(rsi_1h_s.iloc[-1])
     rsi_1h_prev = float(rsi_1h_s.iloc[-2])
@@ -391,7 +384,6 @@ def _find_scanner_v1(
     if not ha_1h_green:
         return None
 
-    # 4) 30m RSI > 1H RSI aur 30m Smoothed HA Green
     rsi_30m_s = calculate_rsi(df_30m["close"], 14)
     rsi_30m_now = float(rsi_30m_s.iloc[-1])
     ha_30m = calculate_smoothed_heikin_ashi(df_30m, smooth_len=10)
@@ -446,6 +438,7 @@ def _find_price_action(
     if not (rsi_1h_now > rsi_1h_prev):
         return None
 
+    open_now = float(df_1h["open"].iloc[-1])
     low_now = float(df_1h["low"].iloc[-1])
     close_now = float(df_1h["close"].iloc[-1])
     low_prev = float(df_1h["low"].iloc[-2])
@@ -457,14 +450,26 @@ def _find_price_action(
 
     recent_highs = df_1h["high"].iloc[-21:-1].to_numpy(dtype=float)
     recent_lows = df_1h["low"].iloc[-21:-1].to_numpy(dtype=float)
-    range_pct = (float(np.max(recent_highs)) - float(np.min(recent_lows))) / max(close_now, 1e-9)
+    range_high = float(np.max(recent_highs))
+    range_low = float(np.min(recent_lows))
+    range_span = range_high - range_low
+    range_pct = range_span / max(close_now, 1e-9)
     ema_dist_pct = abs(close_now - ema50_now) / ema50_now
 
-    is_sideways = (range_pct <= 0.12) and (ema_dist_pct <= 0.06)
+    # Price ka range ke andar position (0 = bottom, 1 = top)
+    pos_in_range = (close_now - range_low) / range_span if range_span > 0 else 1.0
+
+    # Tight sideways consolidation: range <= 8%, EMA distance <= 3%, green candle, lower part of range
+    is_sideways = (
+        (range_pct <= 0.08)
+        and (ema_dist_pct <= 0.03)
+        and (close_now > open_now)
+        and (pos_in_range <= 0.45)
+    )
     is_uptrend = (close_now > ema50_now) and (ema50_now >= ema50_prev)
 
     signal_type: Optional[str] = None
-    if is_sideways and (25.0 <= rsi_1h_now <= 42.0):
+    if is_sideways and (28.0 <= rsi_1h_now <= 38.0):
         signal_type = "PA_SIDEWAYS"
     elif is_uptrend and (30.0 <= rsi_1h_now <= 42.0):
         signal_type = "PA_UPTREND"
@@ -968,7 +973,7 @@ def dashboard() -> str:
 
     <div class="box">
       <div class="box-header">
-        <h2 class="title-pa">Dabba 3: PRICE ACTION (Sideways 1H RSI 25–42 &bull; Uptrend 1H RSI 30–42 &bull; 30m RSI &gt; 1H RSI)</h2>
+        <h2 class="title-pa">Dabba 3: PRICE ACTION (Sideways Range &le;8% &amp; RSI 28–38 &bull; Uptrend RSI 30–42 &bull; 30m RSI &gt; 1H RSI)</h2>
         <div class="controls">
           <button id="btnPaStart" class="btn-start" onclick="controlBox('pa', 'start')">Start Price Action</button>
           <button id="btnPaStop" class="btn-stop" onclick="controlBox('pa', 'stop')" disabled>Stop Price Action</button>
@@ -1077,7 +1082,7 @@ def dashboard() -> str:
           document.getElementById('paRows'),
           document.getElementById('btnPaStart'),
           document.getElementById('btnPaStop'),
-          'Scanning all Spot USDT coins for PRICE ACTION (Sideways 25-42 & Uptrend 30-42)...',
+          'Scanning all Spot USDT coins for PRICE ACTION (Sideways &le;8% Range & Uptrend)...',
           'Price Action scanner stopped. Click "Start Price Action" to start.'
         );
       } catch (e) {
