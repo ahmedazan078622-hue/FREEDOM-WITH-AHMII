@@ -1,4 +1,5 @@
 import os
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -24,7 +25,14 @@ MAX_SYMBOLS = int(os.getenv("MAX_SYMBOLS", "0"))
 MIN_QUOTE_VOLUME = float(os.getenv("MIN_QUOTE_VOLUME", "0"))
 SCAN_WORKERS = int(os.getenv("SCAN_WORKERS", "4"))
 SYMBOL_CACHE_TTL_SEC = int(os.getenv("SYMBOL_CACHE_TTL_SEC", "900"))
+ALLOW_STOCK_BUSDT = os.getenv("ALLOW_STOCK_BUSDT", "false").lower() == "true"
 PKT_TZ = timezone(timedelta(hours=5))
+
+BLOCKED_BASES = {
+    "RLUSD", "USDC", "FDUSD", "DAI", "USDE", "TUSD", "BUSD",
+    "PYUSD", "USDP", "EUR", "GBP", "BRL", "AEUR", "EURI",
+}
+LEVERAGE_SUFFIX_RE = re.compile(r"(UP|DOWN|BULL|BEAR|\d+[LS])$", re.IGNORECASE)
 
 app = FastAPI(title="Freedom With Ahmii - Triple Spot USDT Scanners")
 app.add_middleware(
@@ -79,6 +87,19 @@ _pa_status: Dict[str, Any] = {
     "total_signals": 0,
     "market": MARKET_TYPE,
 }
+
+
+def is_allowed_spot_usdt_symbol(symbol: str) -> bool:
+    if not symbol or not symbol.endswith("USDT"):
+        return False
+    base = symbol[:-4].upper()
+    if not base or base in BLOCKED_BASES:
+        return False
+    if LEVERAGE_SUFFIX_RE.search(base):
+        return False
+    if not ALLOW_STOCK_BUSDT and len(base) > 2 and base.endswith("B"):
+        return False
+    return True
 
 
 def format_pkt_time(dt: datetime) -> str:
@@ -171,11 +192,6 @@ def get_all_spot_usdt_symbols(session: requests.Session, base_url: str) -> List[
         ex_resp = session.get(f"{base_url}/api/v3/exchangeInfo", timeout=20)
         ex_resp.raise_for_status()
         ex_data = ex_resp.json()
-        excluded_substrings = (
-            "UPUSDT", "DOWNUSDT", "BULLUSDT", "BEARUSDT",
-            "USDCUSDT", "FDUSDUSDT", "TUSDUSDT", "USDPUSDT",
-            "EURUSDT", "GBPUSDT", "BRLUSDT", "AEURUSDT", "EURIUSDT",
-        )
         symbols: List[str] = []
         for item in ex_data.get("symbols", []):
             sym = item.get("symbol", "")
@@ -183,9 +199,7 @@ def get_all_spot_usdt_symbols(session: requests.Session, base_url: str) -> List[
             status = item.get("status", "")
             if status != "TRADING":
                 continue
-            if quote != "USDT" or not sym.endswith("USDT"):
-                continue
-            if any(bad in sym for bad in excluded_substrings):
+            if quote != "USDT" or not is_allowed_spot_usdt_symbol(sym):
                 continue
             symbols.append(sym)
 
@@ -206,7 +220,7 @@ def get_all_spot_usdt_symbols(session: requests.Session, base_url: str) -> List[
     valid = []
     for t in tickers:
         sym = t.get("symbol", "")
-        if not sym.endswith("USDT"):
+        if not is_allowed_spot_usdt_symbol(sym):
             continue
         try:
             q_vol = float(t.get("quoteVolume", 0.0))
@@ -424,14 +438,6 @@ def _find_price_action(
     df_1h: pd.DataFrame,
     df_30m: pd.DataFrame,
 ) -> Optional[Dict[str, Any]]:
-    """
-    PRICE ACTION:
-    - Dono trends (SIDEWAYS aur UPTREND) mein 30m RSI > 1H RSI zaroori
-    - 1H RSI upar ja raha ho (rsi_1h_now > rsi_1h_prev)
-    - Current 1H candle low se upar bounce kar rahi ho (close_now > low_now)
-    - SIDEWAYS: 1H sideways range + 1H RSI 25.0 se 40.0 ke darmiyan
-    - UPTREND: 1H uptrend (close > EMA50 & EMA50 rising) + 1H RSI 30.0 se 40.0 ke darmiyan
-    """
     if df_1h is None or df_1h.empty or len(df_1h) < 60:
         return None
     if df_30m is None or df_30m.empty or len(df_30m) < 25:
@@ -454,7 +460,6 @@ def _find_price_action(
     ):
         return None
 
-    # Dono trends ke liye strict 30m RSI > 1H RSI confirmation
     if not (
         rsi_30m_now > rsi_1h_now
         and rsi_30m_prev > rsi_1h_prev
@@ -462,7 +467,6 @@ def _find_price_action(
     ):
         return None
 
-    # 1H RSI upar ja raha ho
     if not (rsi_1h_now > rsi_1h_prev):
         return None
 
@@ -506,7 +510,7 @@ def _find_price_action(
 
 
 def _scan_div_one_symbol(symbol: str, base_url: str) -> Optional[Dict[str, Any]]:
-    if _stop_div.is_set() or not symbol.endswith("USDT"):
+    if _stop_div.is_set() or not is_allowed_spot_usdt_symbol(symbol):
         return None
     session = requests.Session()
     session.headers.update({"User-Agent": "FreedomWithAhmiiScanner/1.0"})
@@ -530,7 +534,7 @@ def _scan_div_one_symbol(symbol: str, base_url: str) -> Optional[Dict[str, Any]]
 
 
 def _scan_v1_one_symbol(symbol: str, base_url: str) -> Optional[Dict[str, Any]]:
-    if _stop_v1.is_set() or not symbol.endswith("USDT"):
+    if _stop_v1.is_set() or not is_allowed_spot_usdt_symbol(symbol):
         return None
     session = requests.Session()
     session.headers.update({"User-Agent": "FreedomWithAhmiiScanner/1.0"})
@@ -556,7 +560,7 @@ def _scan_v1_one_symbol(symbol: str, base_url: str) -> Optional[Dict[str, Any]]:
 
 
 def _scan_pa_one_symbol(symbol: str, base_url: str) -> Optional[Dict[str, Any]]:
-    if _stop_pa.is_set() or not symbol.endswith("USDT"):
+    if _stop_pa.is_set() or not is_allowed_spot_usdt_symbol(symbol):
         return None
     session = requests.Session()
     session.headers.update({"User-Agent": "FreedomWithAhmiiScanner/1.0"})
