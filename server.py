@@ -4,7 +4,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 import pandas as pd
@@ -26,6 +26,8 @@ MIN_QUOTE_VOLUME = float(os.getenv("MIN_QUOTE_VOLUME", "0"))
 SCAN_WORKERS = int(os.getenv("SCAN_WORKERS", "4"))
 SYMBOL_CACHE_TTL_SEC = int(os.getenv("SYMBOL_CACHE_TTL_SEC", "900"))
 ALLOW_STOCK_BUSDT = os.getenv("ALLOW_STOCK_BUSDT", "false").lower() == "true"
+MIN_COIN_AGE_DAYS = int(os.getenv("MIN_COIN_AGE_DAYS", "75"))  # ~2.5 months old
+MIN_ACTIVE_PAIRS = int(os.getenv("MIN_ACTIVE_PAIRS", "3"))     # At least 3 pairs on Binance
 PKT_TZ = timezone(timedelta(hours=5))
 
 BLOCKED_BASES = {
@@ -34,7 +36,7 @@ BLOCKED_BASES = {
 }
 LEVERAGE_SUFFIX_RE = re.compile(r"(UP|DOWN|BULL|BEAR|\d+[LS])$", re.IGNORECASE)
 
-app = FastAPI(title="Freedom With Ahmii - 1H Bullish Divergence Scanner")
+app = FastAPI(title="Freedom With Ahmii - Divergence & Gainers Scanner")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -42,18 +44,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# --- Divergence Control & State ---
 _stop_div = threading.Event()
 _thread_div: Optional[threading.Thread] = None
-
-_control_lock = threading.Lock()
-_state_lock = threading.Lock()
-_symbol_cache_lock = threading.Lock()
-
-_cached_symbols: List[str] = []
-_cached_symbols_ts: float = 0.0
-
 _div_signals_map: Dict[str, Dict[str, Any]] = {}
-
 _div_status: Dict[str, Any] = {
     "is_running": False,
     "last_scan_pkt": "Stopped (Click 'Start Divergence')",
@@ -62,6 +56,33 @@ _div_status: Dict[str, Any] = {
     "total_signals": 0,
     "market": MARKET_TYPE,
 }
+
+# --- Gainers Control & State ---
+_stop_gain = threading.Event()
+_thread_gain: Optional[threading.Thread] = None
+_gain_signals_map: Dict[str, Dict[str, Any]] = {}
+_gain_status: Dict[str, Any] = {
+    "is_running": False,
+    "last_scan_pkt": "Stopped (Click 'Start Gainers')",
+    "scanned_pairs": 0,
+    "total_pairs": 0,
+    "total_signals": 0,
+    "market": "SPOT",
+}
+
+_control_lock = threading.Lock()
+_state_lock = threading.Lock()
+_symbol_cache_lock = threading.Lock()
+
+_cached_symbols: List[str] = []
+_cached_symbols_ts: float = 0.0
+
+# Cache for Exchange Metadata (Pair counts & Age verification)
+_meta_cache_lock = threading.Lock()
+_cached_eligible_gainer_bases: Dict[str, int] = {}  # baseAsset -> active pair count
+_cached_meta_ts: float = 0.0
+_verified_old_symbols: Set[str] = set()
+_too_new_symbols: Set[str] = set()
 
 
 def is_allowed_spot_usdt_symbol(symbol: str) -> bool:
@@ -180,6 +201,7 @@ def get_all_spot_usdt_symbols(session: requests.Session, base_url: str) -> List[
     return final_names
 
 
+# ==================== DIVERGENCE LOGIC ====================
 def _segments_intersect(
     p1: Tuple[float, float],
     p2: Tuple[float, float],
@@ -290,7 +312,6 @@ def _find_1h_divergence(
     if np.isnan(curr_rsi) or np.isnan(rsi_30m_now):
         return None
 
-    # 1) 1H RSI 25 se 40 ke darmiyan + 30m RSI > 1H RSI
     if not (rsi_min <= curr_rsi <= rsi_max):
         return None
     if not (rsi_30m_now > curr_rsi):
@@ -306,17 +327,14 @@ def _find_1h_divergence(
         prev_low = float(lows[prev_idx])
         prev_rsi = float(rsis[prev_idx])
 
-        # Local swing low check
         left_ok = prev_idx == 0 or prev_low <= lows[prev_idx - 1]
         right_ok = prev_low <= lows[prev_idx + 1]
         if not (left_ok and right_ok):
             continue
 
-        # 2) Price Lower Low + RSI Higher Low
         if not (curr_low < prev_low and curr_rsi > prev_rsi):
             continue
 
-        # 3) Shaffaf price trendline aur unbroken RSI trendline
         if not _is_clean_price_trendline(opens, closes, lows, prev_idx, live_idx, prev_low, curr_low):
             continue
         if not _is_clean_rsi_trendline(rsis, prev_idx, live_idx, prev_rsi, curr_rsi):
@@ -417,9 +435,249 @@ def _div_loop() -> None:
         _div_status["last_scan_pkt"] = "Stopped"
 
 
+# ==================== GAINERS SCANNER LOGIC ====================
+def _get_eligible_gainer_bases(session: requests.Session, spot_url: str) -> Dict[str, int]:
+    """
+    Returns {baseAsset: active_pair_count} for coins that:
+    1) Are actively TRADING on Spot
+    2) Have >= MIN_ACTIVE_PAIRS (3 pairs) on Binance Spot
+    3) Are not marked as delisting/restricted
+    """
+    global _cached_eligible_gainer_bases, _cached_meta_ts
+    now_ts = time.time()
+
+    with _meta_cache_lock:
+        if _cached_eligible_gainer_bases and (now_ts - _cached_meta_ts) < SYMBOL_CACHE_TTL_SEC:
+            return dict(_cached_eligible_gainer_bases)
+
+    ex_resp = session.get(f"{spot_url}/api/v3/exchangeInfo", timeout=20)
+    ex_resp.raise_for_status()
+    ex_data = ex_resp.json()
+
+    base_pair_counts: Dict[str, int] = {}
+    usdt_tradable_bases: Set[str] = set()
+
+    for item in ex_data.get("symbols", []):
+        sym = item.get("symbol", "")
+        base = item.get("baseAsset", "").upper()
+        quote = item.get("quoteAsset", "").upper()
+        status = item.get("status", "")
+        is_spot_allowed = item.get("isSpotTradingAllowed", True)
+
+        if status != "TRADING" or not is_spot_allowed:
+            continue
+
+        base_pair_counts[base] = base_pair_counts.get(base, 0) + 1
+        if quote == "USDT" and is_allowed_spot_usdt_symbol(sym):
+            usdt_tradable_bases.add(base)
+
+    eligible: Dict[str, int] = {}
+    for base in usdt_tradable_bases:
+        cnt = base_pair_counts.get(base, 0)
+        if cnt >= MIN_ACTIVE_PAIRS:
+            eligible[base] = cnt
+
+    with _meta_cache_lock:
+        if eligible:
+            _cached_eligible_gainer_bases = dict(eligible)
+            _cached_meta_ts = now_ts
+
+    return eligible
+
+
+def _get_all_usdt_gainers(session: requests.Session, spot_url: str) -> List[Dict[str, Any]]:
+    """
+    Fetches all Binance Spot USDT pairs with positive 24h price change (Gainers),
+    sorted from highest % gain to lowest.
+    """
+    eligible_bases = _get_eligible_gainer_bases(session, spot_url)
+
+    resp = session.get(f"{spot_url}/api/v3/ticker/24hr", timeout=20)
+    resp.raise_for_status()
+    tickers = resp.json()
+
+    gainers: List[Dict[str, Any]] = []
+    for t in tickers:
+        sym = t.get("symbol", "")
+        if not is_allowed_spot_usdt_symbol(sym):
+            continue
+        base = sym[:-4].upper()
+        if base not in eligible_bases:
+            continue
+
+        try:
+            pct_change = float(t.get("priceChangePercent", 0.0))
+            last_price = float(t.get("lastPrice", 0.0))
+            q_vol = float(t.get("quoteVolume", 0.0))
+        except (ValueError, TypeError):
+            continue
+
+        # Must be a Gainer (> 0% in 24h) and have valid price
+        if pct_change <= 0.0 or last_price <= 0.0:
+            continue
+        if q_vol < MIN_QUOTE_VOLUME:
+            continue
+
+        gainers.append({
+            "symbol": sym,
+            "base": base,
+            "pct_change": pct_change,
+            "pair_count": eligible_bases[base],
+        })
+
+    # Sort highest gainers first
+    gainers.sort(key=lambda x: x["pct_change"], reverse=True)
+    if MAX_SYMBOLS > 0:
+        gainers = gainers[:MAX_SYMBOLS]
+    return gainers
+
+
+def _is_coin_old_enough(session: requests.Session, symbol: str, spot_url: str) -> bool:
+    """
+    Checks if the coin has at least MIN_COIN_AGE_DAYS (75 days ~ 2.5 months) of daily history.
+    Caches result so daily candles are only checked once per coin.
+    """
+    with _meta_cache_lock:
+        if symbol in _verified_old_symbols:
+            return True
+        if symbol in _too_new_symbols:
+            return False
+
+    df_1d = fetch_klines(session, symbol, "1d", spot_url, limit=MIN_COIN_AGE_DAYS + 5)
+    is_old = (df_1d is not None and not df_1d.empty and len(df_1d) >= MIN_COIN_AGE_DAYS)
+
+    with _meta_cache_lock:
+        if is_old:
+            _verified_old_symbols.add(symbol)
+        else:
+            _too_new_symbols.add(symbol)
+
+    return is_old
+
+
+def _scan_gainer_one_symbol(item: Dict[str, Any], spot_url: str) -> Optional[Dict[str, Any]]:
+    symbol = item["symbol"]
+    if _stop_gain.is_set():
+        return None
+
+    session = requests.Session()
+    session.headers.update({"User-Agent": "FreedomWithAhmiiScanner/1.0"})
+    try:
+        # 1) Age check: Must be >= ~2.5 months old (not a brand new listing)
+        if not _is_coin_old_enough(session, symbol, spot_url):
+            return None
+
+        # 2) Fetch 1H and 30m klines
+        df_1h = fetch_klines(session, symbol, "1h", spot_url, limit=120)
+        time.sleep(0.04)
+        df_30m = fetch_klines(session, symbol, "30m", spot_url, limit=100)
+
+        if df_1h is None or df_1h.empty or len(df_1h) < 25:
+            return None
+        if df_30m is None or df_30m.empty or len(df_30m) < 20:
+            return None
+
+        rsi_1h_s = calculate_rsi(df_1h["close"], 14)
+        rsi_30m_s = calculate_rsi(df_30m["close"], 14)
+
+        curr_rsi_1h = float(rsi_1h_s.iloc[-1])
+        prev_rsi_1h = float(rsi_1h_s.iloc[-2])
+        curr_rsi_30m = float(rsi_30m_s.iloc[-1])
+        curr_close = float(df_1h["close"].iloc[-1])
+
+        if any(np.isnan(v) for v in (curr_rsi_1h, prev_rsi_1h, curr_rsi_30m)):
+            return None
+
+        # Condition A: 1H RSI between 53 and 56
+        if not (53.0 <= curr_rsi_1h <= 56.0):
+            return None
+
+        # Condition B: 1H RSI rising from bottom to top (not falling)
+        if not (curr_rsi_1h > prev_rsi_1h):
+            return None
+
+        # Condition C: 30m RSI > 1H RSI
+        if not (curr_rsi_30m > curr_rsi_1h):
+            return None
+
+        now_dt = datetime.now(timezone.utc)
+        return {
+            "symbol": symbol,
+            "price": f"{curr_close:.8f}".rstrip("0").rstrip("."),
+            "change_24h": f"+{item['pct_change']:.2f}%",
+            "rsi_1h_prev": f"{prev_rsi_1h:.1f}",
+            "rsi_1h_now": f"{curr_rsi_1h:.1f}",
+            "rsi_30m": f"{curr_rsi_30m:.1f}",
+            "pairs_count": int(item["pair_count"]),
+            "detected_at": format_pkt_time(now_dt),
+            "created_ts": now_dt.timestamp(),
+        }
+    except Exception:
+        return None
+    finally:
+        session.close()
+
+
+def _gainers_loop() -> None:
+    spot_url = "https://data-api.binance.vision"
+    setup_session = requests.Session()
+    setup_session.headers.update({"User-Agent": "FreedomWithAhmiiScanner/1.0"})
+
+    while not _stop_gain.is_set():
+        try:
+            gainers = _get_all_usdt_gainers(setup_session, spot_url)
+            with _state_lock:
+                _gain_status["total_pairs"] = len(gainers)
+                _gain_status["scanned_pairs"] = 0
+                _gain_status["last_scan_pkt"] = f"Scanning {len(gainers)} USDT Gainers..."
+
+            completed_count = 0
+            with ThreadPoolExecutor(max_workers=SCAN_WORKERS) as executor:
+                futures = {
+                    executor.submit(_scan_gainer_one_symbol, item, spot_url): item["symbol"]
+                    for item in gainers
+                }
+                for fut in as_completed(futures):
+                    if _stop_gain.is_set():
+                        break
+                    res = fut.result()
+                    if res:
+                        with _state_lock:
+                            _gain_signals_map[res["symbol"]] = res
+                            _gain_status["total_signals"] = len(_gain_signals_map)
+                    completed_count += 1
+                    if completed_count % 10 == 0 or completed_count == len(gainers):
+                        with _state_lock:
+                            _gain_status["scanned_pairs"] = completed_count
+                            _gain_status["total_signals"] = len(_gain_signals_map)
+                    time.sleep(0.06)
+
+            if not _stop_gain.is_set():
+                now_pkt = format_pkt_time(datetime.now(timezone.utc))
+                with _state_lock:
+                    _gain_status["last_scan_pkt"] = f"Cycle done ({now_pkt}) — waiting {SCAN_INTERVAL_SEC}s..."
+                    _gain_status["scanned_pairs"] = len(gainers)
+                    _gain_status["total_pairs"] = len(gainers)
+                    _gain_status["total_signals"] = len(_gain_signals_map)
+
+        except Exception as exc:
+            with _state_lock:
+                _gain_status["last_scan_pkt"] = f"Error: {exc}"
+
+        if SCAN_INTERVAL_SEC > 0 and not _stop_gain.is_set():
+            _stop_gain.wait(SCAN_INTERVAL_SEC)
+
+    setup_session.close()
+    with _state_lock:
+        _gain_status["is_running"] = False
+        _gain_status["last_scan_pkt"] = "Stopped"
+
+
+# ==================== FASTAPI ENDPOINTS ====================
 @app.on_event("shutdown")
 def on_shutdown() -> None:
     _stop_div.set()
+    _stop_gain.set()
 
 
 @app.post("/api/div/start")
@@ -457,12 +715,48 @@ def clear_div() -> JSONResponse:
     return JSONResponse({"ok": True, "message": "Divergence signals cleared"})
 
 
+@app.post("/api/gain/start")
+def start_gain() -> JSONResponse:
+    global _thread_gain
+    with _control_lock:
+        if _thread_gain is not None and _thread_gain.is_alive():
+            return JSONResponse({"ok": True, "message": "Gainers scanner already running"})
+        _stop_gain.clear()
+        with _state_lock:
+            _gain_status["is_running"] = True
+            _gain_status["scanned_pairs"] = 0
+            _gain_status["total_pairs"] = 0
+            _gain_status["last_scan_pkt"] = "Starting Gainers scan..."
+        _thread_gain = threading.Thread(target=_gainers_loop, daemon=True)
+        _thread_gain.start()
+    return JSONResponse({"ok": True, "message": "Gainers scanner started"})
+
+
+@app.post("/api/gain/stop")
+def stop_gain() -> JSONResponse:
+    with _control_lock:
+        _stop_gain.set()
+        with _state_lock:
+            _gain_status["is_running"] = False
+            _gain_status["last_scan_pkt"] = "Stopping..."
+    return JSONResponse({"ok": True, "message": "Gainers scanner stopped"})
+
+
+@app.post("/api/gain/clear")
+def clear_gain() -> JSONResponse:
+    with _state_lock:
+        _gain_signals_map.clear()
+        _gain_status["total_signals"] = 0
+    return JSONResponse({"ok": True, "message": "Gainers signals cleared"})
+
+
 @app.get("/health")
 def health() -> Dict[str, Any]:
     with _state_lock:
         return {
             "ok": True,
             "divergence": dict(_div_status),
+            "gainers": dict(_gain_status),
         }
 
 
@@ -474,9 +768,15 @@ def api_signals() -> JSONResponse:
             key=lambda x: x.get("created_ts", 0.0),
             reverse=True,
         )
+        gain_list = sorted(
+            _gain_signals_map.values(),
+            key=lambda x: x.get("created_ts", 0.0),
+            reverse=True,
+        )
         return JSONResponse(
             content={
                 "divergence": {"status": dict(_div_status), "signals": div_list},
+                "gainers": {"status": dict(_gain_status), "signals": gain_list},
             }
         )
 
@@ -488,7 +788,7 @@ def dashboard() -> str:
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Freedom With Ahmii — 1H Bullish Divergence Scanner</title>
+  <title>Freedom With Ahmii — Divergence &amp; Gainers Scanner</title>
   <style>
     body { font-family: system-ui, -apple-system, sans-serif; background: #0b0f19; color: #e5e7eb; margin: 0; padding: 18px; }
     .wrap { max-width: 1200px; margin: 0 auto; display: flex; flex-direction: column; gap: 24px; }
@@ -496,6 +796,7 @@ def dashboard() -> str:
     .box-header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 12px; }
     h2 { font-size: 1.12rem; margin: 0; }
     .title-div { color: #38bdf8; }
+    .title-gain { color: #34d399; }
     .controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
     button { border: none; padding: 8px 14px; border-radius: 8px; font-weight: 700; cursor: pointer; font-size: 0.84rem; transition: 0.2s; }
     .btn-start { background: #10b981; color: #052e16; }
@@ -512,6 +813,7 @@ def dashboard() -> str:
     th { background: #1f2937; color: #93c5fd; font-weight: 600; }
     .badge { padding: 3px 7px; border-radius: 6px; font-size: 0.75rem; font-weight: 700; }
     .reg { background: #064e3b; color: #6ee7b7; }
+    .gain-badge { background: #065f46; color: #a7f3d0; }
     .candles-pill { background: #1f2937; color: #fbbf24; padding: 2px 7px; border-radius: 6px; font-weight: 600; font-size: 0.78rem; }
     .sym-link { color: #f8fafc; text-decoration: none; font-weight: 700; }
     .sym-link:hover { color: #38bdf8; text-decoration: underline; }
@@ -520,6 +822,7 @@ def dashboard() -> str:
 </head>
 <body>
   <div class="wrap">
+    <!-- BOX 1: 1H BULLISH DIVERGENCE -->
     <div class="box">
       <div class="box-header">
         <h2 class="title-div">1H Bullish Divergence (Clean Price &amp; RSI Trendlines &bull; 1H RSI 25–40 &bull; 30m RSI &gt; 1H RSI)</h2>
@@ -542,12 +845,41 @@ def dashboard() -> str:
         </tbody>
       </table>
     </div>
+
+    <!-- BOX 2: BINANCE USDT GAINERS -->
+    <div class="box">
+      <div class="box-header">
+        <h2 class="title-gain">Binance USDT Gainers (1H RSI 53–56 Rising &bull; 30m RSI &gt; 1H RSI &bull; &ge;3 Pairs &bull; Old Coins)</h2>
+        <div class="controls">
+          <button id="btnGainStart" class="btn-start" onclick="controlBox('gain', 'start')">Start Gainers</button>
+          <button id="btnGainStop" class="btn-stop" onclick="controlBox('gain', 'stop')" disabled>Stop Gainers</button>
+          <button id="btnGainClear" class="btn-clear" onclick="clearBox('gain')">Clear Gainers</button>
+        </div>
+      </div>
+      <div class="meta" id="gainStatus">Loading Gainers scanner status...</div>
+      <table>
+        <thead>
+          <tr>
+            <th>Symbol</th><th>24h Gain</th><th>Price</th><th>1H RSI (Prev &rarr; Now)</th>
+            <th>30m RSI</th><th>Active Pairs</th><th>Detected (PKT)</th>
+          </tr>
+        </thead>
+        <tbody id="gainRows">
+          <tr><td colspan="7" class="empty">Click "Start Gainers" to scan all Binance Spot USDT Gainers.</td></tr>
+        </tbody>
+      </table>
+    </div>
   </div>
 
   <script>
     async function controlBox(boxKey, action) {
-      document.getElementById('btnDivStart').disabled = true;
-      document.getElementById('btnDivStop').disabled = true;
+      if (boxKey === 'div') {
+        document.getElementById('btnDivStart').disabled = true;
+        document.getElementById('btnDivStop').disabled = true;
+      } else {
+        document.getElementById('btnGainStart').disabled = true;
+        document.getElementById('btnGainStop').disabled = true;
+      }
       try {
         await fetch(`/api/${boxKey}/${action}`, { method: 'POST' });
         await loadAll();
@@ -565,20 +897,25 @@ def dashboard() -> str:
       }
     }
 
-    function renderSection(sec, stEl, rowsEl, startBtn, stopBtn, emptyRunningMsg, emptyStoppedMsg) {
+    function renderDivSection(sec) {
       const st = (sec && sec.status) || {};
       const signals = (sec && sec.signals) || [];
       const running = Boolean(st.is_running);
 
-      startBtn.disabled = running;
-      stopBtn.disabled = !running;
+      document.getElementById('btnDivStart').disabled = running;
+      document.getElementById('btnDivStop').disabled = !running;
 
       const pairText = st.total_pairs ? `${st.scanned_pairs || 0}/${st.total_pairs}` : `${st.scanned_pairs || 0}`;
-      stEl.textContent =
+      document.getElementById('divStatus').textContent =
         `Status: ${running ? 'RUNNING (Continuous)' : 'STOPPED'} | Market: ${st.market || 'SPOT'} | Pairs: ${pairText} | Signals: ${st.total_signals || 0} | Info: ${st.last_scan_pkt || ''}`;
 
+      const rowsEl = document.getElementById('divRows');
       if (!signals.length) {
-        rowsEl.innerHTML = `<tr><td colspan="8" class="empty">${running ? emptyRunningMsg : emptyStoppedMsg}</td></tr>`;
+        rowsEl.innerHTML = `<tr><td colspan="8" class="empty">${
+          running
+            ? 'Scanning all Spot USDT coins for 1H Bullish Divergence (Clean Trendlines • 1H RSI 25–40 • 30m RSI > 1H RSI)...'
+            : 'Divergence scanner stopped. Click "Start Divergence" to start.'
+        }</td></tr>`;
         return;
       }
 
@@ -597,21 +934,51 @@ def dashboard() -> str:
       }).join('');
     }
 
+    function renderGainSection(sec) {
+      const st = (sec && sec.status) || {};
+      const signals = (sec && sec.signals) || [];
+      const running = Boolean(st.is_running);
+
+      document.getElementById('btnGainStart').disabled = running;
+      document.getElementById('btnGainStop').disabled = !running;
+
+      const pairText = st.total_pairs ? `${st.scanned_pairs || 0}/${st.total_pairs}` : `${st.scanned_pairs || 0}`;
+      document.getElementById('gainStatus').textContent =
+        `Status: ${running ? 'RUNNING (Continuous)' : 'STOPPED'} | Market: SPOT GAINERS | Coins: ${pairText} | Signals: ${st.total_signals || 0} | Info: ${st.last_scan_pkt || ''}`;
+
+      const rowsEl = document.getElementById('gainRows');
+      if (!signals.length) {
+        rowsEl.innerHTML = `<tr><td colspan="7" class="empty">${
+          running
+            ? 'Scanning all Binance Spot USDT Gainers (1H RSI 53–56 Rising • 30m RSI > 1H RSI • ≥3 Pairs • Old Coins)...'
+            : 'Gainers scanner stopped. Click "Start Gainers" to start.'
+        }</td></tr>`;
+        return;
+      }
+
+      rowsEl.innerHTML = signals.map(s => {
+        const chartUrl = `https://gocharting.com/terminal?ticker=BINANCE:${s.symbol}`;
+        return `<tr>
+          <td><a class="sym-link" href="${chartUrl}" target="_blank" rel="noopener">${s.symbol} &#8599;</a></td>
+          <td><span class="badge gain-badge">${s.change_24h}</span></td>
+          <td>$${s.price}</td>
+          <td>${s.rsi_1h_prev} &rarr; <strong>${s.rsi_1h_now}</strong></td>
+          <td><strong>${s.rsi_30m}</strong></td>
+          <td><span class="candles-pill">${s.pairs_count} Pairs</span></td>
+          <td>${s.detected_at}</td>
+        </tr>`;
+      }).join('');
+    }
+
     async function loadAll() {
       try {
         const res = await fetch('/api/signals');
         const data = await res.json();
-        renderSection(
-          data.divergence,
-          document.getElementById('divStatus'),
-          document.getElementById('divRows'),
-          document.getElementById('btnDivStart'),
-          document.getElementById('btnDivStop'),
-          'Scanning all Spot USDT coins for 1H Bullish Divergence (Clean Trendlines • 1H RSI 25–40 • 30m RSI > 1H RSI)...',
-          'Divergence scanner stopped. Click "Start Divergence" to start.'
-        );
+        renderDivSection(data.divergence);
+        renderGainSection(data.gainers);
       } catch (e) {
         document.getElementById('divStatus').textContent = 'Connection error, retrying...';
+        document.getElementById('gainStatus').textContent = 'Connection error, retrying...';
       }
     }
 
