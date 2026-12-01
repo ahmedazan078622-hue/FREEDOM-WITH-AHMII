@@ -388,28 +388,54 @@ def _find_scanner_v1(
     df_1h: pd.DataFrame,
     df_30m: pd.DataFrame,
 ) -> Optional[Dict[str, Any]]:
-    if df_1d is None or df_1d.empty or len(df_1d) < 60:
+    if df_1d is None or df_1d.empty or len(df_1d) < 210:
         return None
-    if df_1h is None or df_1h.empty or len(df_1h) < 60:
+    if df_1h is None or df_1h.empty or len(df_1h) < 210:
         return None
     if df_30m is None or df_30m.empty or len(df_30m) < 25:
         return None
 
+    # 1) Mazboot 1D Uptrend: Price > EMA 50 >= EMA 200 aur EMA 50 upar ja rahi ho
     ema_1d_50 = df_1d["close"].ewm(span=50, adjust=False).mean()
+    ema_1d_200 = df_1d["close"].ewm(span=200, adjust=False).mean()
+
     close_1d = float(df_1d["close"].iloc[-1])
     ema50_1d_now = float(ema_1d_50.iloc[-1])
     ema50_1d_prev = float(ema_1d_50.iloc[-2])
+    ema200_1d_now = float(ema_1d_200.iloc[-1])
 
-    if not (close_1d > ema50_1d_now and ema50_1d_now >= ema50_1d_prev):
+    if ema50_1d_now <= 0 or ema200_1d_now <= 0:
+        return None
+    if not (
+        close_1d > ema50_1d_now
+        and ema50_1d_now >= ema200_1d_now
+        and ema50_1d_now > ema50_1d_prev
+    ):
         return None
 
+    # 2) Mazboot 1H Uptrend: Price > EMA 50 >= EMA 200, EMA 50 ka slope upar, aur over-extended na ho
     ema_1h_50 = df_1h["close"].ewm(span=50, adjust=False).mean()
+    ema_1h_200 = df_1h["close"].ewm(span=200, adjust=False).mean()
+
     close_1h = float(df_1h["close"].iloc[-1])
     ema50_1h_now = float(ema_1h_50.iloc[-1])
+    ema50_1h_prev = float(ema_1h_50.iloc[-2])
+    ema200_1h_now = float(ema_1h_200.iloc[-1])
 
-    if not (close_1h > ema50_1h_now):
+    if ema50_1h_now <= 0 or ema200_1h_now <= 0:
+        return None
+    if not (
+        close_1h > ema50_1h_now
+        and ema50_1h_now >= ema200_1h_now
+        and ema50_1h_now >= ema50_1h_prev
+    ):
         return None
 
+    dist_from_ema50_pct = (close_1h - ema50_1h_now) / ema50_1h_now
+    if dist_from_ema50_pct > 0.12:
+        return None
+
+    # 3) 1H RSI (54 - 56) aur 1H Smoothed HA Green
     rsi_1h_s = calculate_rsi(df_1h["close"], 14)
     rsi_1h_now = float(rsi_1h_s.iloc[-1])
     rsi_1h_prev = float(rsi_1h_s.iloc[-2])
@@ -422,6 +448,7 @@ def _find_scanner_v1(
     if not ha_1h_green:
         return None
 
+    # 4) 30m RSI > 1H RSI aur 30m Smoothed HA Green
     rsi_30m_s = calculate_rsi(df_30m["close"], 14)
     rsi_30m_now = float(rsi_30m_s.iloc[-1])
     ha_30m = calculate_smoothed_heikin_ashi(df_30m, smooth_len=6)
@@ -555,9 +582,9 @@ def _scan_v1_one_symbol(symbol: str, base_url: str) -> Optional[Dict[str, Any]]:
     session = requests.Session()
     session.headers.update({"User-Agent": "FreedomWithAhmiiScanner/1.0"})
     try:
-        df_1d = fetch_klines(session, symbol, "1d", base_url, limit=100)
+        df_1d = fetch_klines(session, symbol, "1d", base_url, limit=250)
         time.sleep(0.05)
-        df_1h = fetch_klines(session, symbol, "1h", base_url, limit=120)
+        df_1h = fetch_klines(session, symbol, "1h", base_url, limit=250)
         time.sleep(0.05)
         df_30m = fetch_klines(session, symbol, "30m", base_url, limit=100)
         sig = _find_scanner_v1(df_1d, df_1h, df_30m)
