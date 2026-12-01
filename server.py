@@ -244,24 +244,20 @@ def _find_1h_divergence(
     df_30m: pd.DataFrame,
     min_bars: int = 3,
     max_bars: int = 60,
-    rsi_min: float = 15.0,
+    rsi_min: float = 25.0,
     rsi_max: float = 40.0,
 ) -> Optional[Dict[str, Any]]:
-    if df_1h is None or df_1h.empty or len(df_1h) < 210:
+    if df_1h is None or df_1h.empty or len(df_1h) < 60:
         return None
     if df_30m is None or df_30m.empty or len(df_30m) < 25:
         return None
 
     rsi_1h_s = calculate_rsi(df_1h["close"], 14)
     rsi_30m_s = calculate_rsi(df_30m["close"], 14)
-    ema_200_s = df_1h["close"].ewm(span=200, adjust=False).mean()
 
-    opens = df_1h["open"].to_numpy(dtype=float)
     lows = df_1h["low"].to_numpy(dtype=float)
-    highs = df_1h["high"].to_numpy(dtype=float)
     closes = df_1h["close"].to_numpy(dtype=float)
     rsis = rsi_1h_s.to_numpy(dtype=float)
-    ema200 = ema_200_s.to_numpy(dtype=float)
 
     live_idx = len(df_1h) - 1
     prev_bar_idx = len(df_1h) - 2
@@ -273,27 +269,18 @@ def _find_1h_divergence(
     if np.isnan(live_rsi_1h) or np.isnan(prev_bar_rsi) or np.isnan(rsi_30m_now):
         return None
 
+    # 1) 1H RSI 25 se 40 ke darmiyan ho
     if not (rsi_min <= live_rsi_1h <= rsi_max):
         return None
 
-    # 1H rising aur 30m rising dono shartein hata di gayi hain; sirf 30m RSI > 1H RSI check hoga
+    # 2) 30m RSI 1H RSI se zyada ho
     if not (rsi_30m_now > live_rsi_1h):
         return None
 
-    curr_open = float(opens[live_idx])
     curr_low = float(lows[live_idx])
-    curr_high = float(highs[live_idx])
     curr_close = float(closes[live_idx])
     curr_rsi = live_rsi_1h
 
-    candle_span = curr_high - curr_low
-    lower_wick = min(curr_open, curr_close) - curr_low
-    if candle_span <= 0 or curr_close <= curr_low:
-        return None
-    if lower_wick <= 0 or (lower_wick / candle_span) < 0.15:
-        return None
-
-    is_uptrend = curr_close > ema200[live_idx]
     start_idx = max(2, live_idx - max_bars)
     end_idx = live_idx - min_bars
 
@@ -301,6 +288,7 @@ def _find_1h_divergence(
         if np.isnan(rsis[prev_idx]):
             continue
 
+        # Swing low detect karein
         if not (
             lows[prev_idx] <= lows[prev_idx - 1]
             and lows[prev_idx] <= lows[prev_idx - 2]
@@ -317,36 +305,13 @@ def _find_1h_divergence(
         if len(between_lows) == 0:
             continue
 
-        bar_diff = int(live_idx - prev_idx)
-
-        price_drop_pct = (prev_low - curr_low) / prev_low
-        rsi_gain = curr_rsi - prev_rsi
-        clean_price_reg = float(np.min(between_lows)) > curr_low
-        clean_rsi_reg = float(np.min(between_rsis)) >= (prev_rsi - 0.3)
-
-        if clean_price_reg and clean_rsi_reg and price_drop_pct >= 0.002 and rsi_gain >= 1.5:
-            return {
-                "type": "REGULAR_BULLISH",
-                "timeframe": "60",
-                "price": f"{curr_close:.8f}".rstrip("0").rstrip("."),
-                "rsi_now": f"{live_rsi_1h:.1f}",
-                "rsi_bottom": f"{curr_rsi:.1f}",
-                "rsi_prev": f"{prev_rsi:.1f}",
-                "rsi_30m": f"{rsi_30m_now:.1f}",
-                "low_now": f"{curr_low:.8f}".rstrip("0").rstrip("."),
-                "low_prev": f"{prev_low:.8f}".rstrip("0").rstrip("."),
-                "candles": bar_diff,
-            }
-
-        if is_uptrend and (25.0 <= curr_rsi <= rsi_max):
-            price_higher_pct = (curr_low - prev_low) / prev_low
-            rsi_drop = prev_rsi - curr_rsi
-            clean_price_hid = float(np.min(between_lows)) >= prev_low
-            clean_rsi_hid = float(np.max(between_rsis)) <= (prev_rsi + 0.3)
-
-            if clean_price_hid and clean_rsi_hid and price_higher_pct >= 0.002 and rsi_drop >= 1.5:
+        # 3) Market pichhle low se neeche ho (curr_low < prev_low) aur RSI pichhle low ke RSI se upar ho (curr_rsi > prev_rsi)
+        if curr_low < prev_low and curr_rsi > prev_rsi:
+            clean_price = float(np.min(between_lows)) > curr_low
+            clean_rsi = float(np.min(between_rsis)) >= (prev_rsi - 0.3)
+            if clean_price and clean_rsi:
                 return {
-                    "type": "HIDDEN_BULLISH",
+                    "type": "REGULAR_BULLISH",
                     "timeframe": "60",
                     "price": f"{curr_close:.8f}".rstrip("0").rstrip("."),
                     "rsi_now": f"{live_rsi_1h:.1f}",
@@ -355,7 +320,7 @@ def _find_1h_divergence(
                     "rsi_30m": f"{rsi_30m_now:.1f}",
                     "low_now": f"{curr_low:.8f}".rstrip("0").rstrip("."),
                     "low_prev": f"{prev_low:.8f}".rstrip("0").rstrip("."),
-                    "candles": bar_diff,
+                    "candles": int(live_idx - prev_idx),
                 }
 
     return None
@@ -413,7 +378,7 @@ def _find_scanner_v1(
     if dist_from_ema50_pct > 0.12:
         return None
 
-    # 3) 1H RSI (54 - 56) aur 1H Smoothed HA Green (1H RSI rising ki koi shart nahi)
+    # 3) 1H RSI (54 - 56) aur 1H Smoothed HA Green
     rsi_1h_s = calculate_rsi(df_1h["close"], 14)
     rsi_1h_now = float(rsi_1h_s.iloc[-1])
     rsi_1h_prev = float(rsi_1h_s.iloc[-2])
@@ -426,7 +391,7 @@ def _find_scanner_v1(
     if not ha_1h_green:
         return None
 
-    # 4) 30m RSI > 1H RSI aur 30m Smoothed HA Green (30m RSI rising ki koi shart nahi)
+    # 4) 30m RSI > 1H RSI aur 30m Smoothed HA Green
     rsi_30m_s = calculate_rsi(df_30m["close"], 14)
     rsi_30m_now = float(rsi_30m_s.iloc[-1])
     ha_30m = calculate_smoothed_heikin_ashi(df_30m, smooth_len=10)
@@ -475,7 +440,6 @@ def _find_price_action(
     if np.isnan(rsi_1h_now) or np.isnan(rsi_1h_prev) or np.isnan(rsi_30m_now):
         return None
 
-    # Sirf 30m RSI > 1H RSI check hoga (30m rising shart hata di gayi hai)
     if not (rsi_30m_now > rsi_1h_now):
         return None
 
@@ -958,7 +922,7 @@ def dashboard() -> str:
   <div class="wrap">
     <div class="box">
       <div class="box-header">
-        <h2 class="title-div">Dabba 1: 1H Bullish Divergence (1H RSI &le; 40 &bull; 30m RSI &gt; 1H RSI)</h2>
+        <h2 class="title-div">Dabba 1: 1H Bullish Divergence (1H RSI 25–40 &bull; Price Lower Low &amp; RSI Higher Low &bull; 30m RSI &gt; 1H RSI)</h2>
         <div class="controls">
           <button id="btnDivStart" class="btn-start" onclick="controlBox('div', 'start')">Start Divergence</button>
           <button id="btnDivStop" class="btn-stop" onclick="controlBox('div', 'stop')" disabled>Stop Divergence</button>
@@ -1095,7 +1059,7 @@ def dashboard() -> str:
           document.getElementById('divRows'),
           document.getElementById('btnDivStart'),
           document.getElementById('btnDivStop'),
-          'Scanning all Spot USDT coins for 1H Bullish Divergence (30m RSI > 1H RSI)...',
+          'Scanning all Spot USDT coins for 1H Bullish Divergence (25-40 RSI &bull; Lower Low / Higher RSI)...',
           'Divergence scanner stopped. Click "Start Divergence" to start.'
         );
         renderSection(
