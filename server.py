@@ -438,7 +438,6 @@ def _find_price_action(
     if not (rsi_1h_now > rsi_1h_prev):
         return None
 
-    open_now = float(df_1h["open"].iloc[-1])
     low_now = float(df_1h["low"].iloc[-1])
     close_now = float(df_1h["close"].iloc[-1])
     low_prev = float(df_1h["low"].iloc[-2])
@@ -456,22 +455,20 @@ def _find_price_action(
     range_pct = range_span / max(close_now, 1e-9)
     ema_dist_pct = abs(close_now - ema50_now) / ema50_now
 
-    # Price ka range ke andar position (0 = bottom, 1 = top)
     pos_in_range = (close_now - range_low) / range_span if range_span > 0 else 1.0
 
-    # Tight sideways consolidation: range <= 8%, EMA distance <= 3%, green candle, lower part of range
+    # Sideways mein green candle zaroori nahi (red par bhi aa sakta hai); 1H RSI 25-40
     is_sideways = (
         (range_pct <= 0.08)
         and (ema_dist_pct <= 0.03)
-        and (close_now > open_now)
         and (pos_in_range <= 0.45)
     )
     is_uptrend = (close_now > ema50_now) and (ema50_now >= ema50_prev)
 
     signal_type: Optional[str] = None
-    if is_sideways and (28.0 <= rsi_1h_now <= 38.0):
+    if is_sideways and (25.0 <= rsi_1h_now <= 40.0):
         signal_type = "PA_SIDEWAYS"
-    elif is_uptrend and (30.0 <= rsi_1h_now <= 42.0):
+    elif is_uptrend and (30.0 <= rsi_1h_now <= 40.0):
         signal_type = "PA_UPTREND"
 
     if not signal_type:
@@ -973,7 +970,7 @@ def dashboard() -> str:
 
     <div class="box">
       <div class="box-header">
-        <h2 class="title-pa">Dabba 3: PRICE ACTION (Sideways Range &le;8% &amp; RSI 28–38 &bull; Uptrend RSI 30–42 &bull; 30m RSI &gt; 1H RSI)</h2>
+        <h2 class="title-pa">Dabba 3: PRICE ACTION (Sideways Range &le;8% &amp; RSI 25–40 &bull; Uptrend RSI 30–40 &bull; 30m RSI &gt; 1H RSI)</h2>
         <div class="controls">
           <button id="btnPaStart" class="btn-start" onclick="controlBox('pa', 'start')">Start Price Action</button>
           <button id="btnPaStop" class="btn-stop" onclick="controlBox('pa', 'stop')" disabled>Stop Price Action</button>
@@ -1082,7 +1079,7 @@ def dashboard() -> str:
           document.getElementById('paRows'),
           document.getElementById('btnPaStart'),
           document.getElementById('btnPaStop'),
-          'Scanning all Spot USDT coins for PRICE ACTION (Sideways &le;8% Range & Uptrend)...',
+          'Scanning all Spot USDT coins for PRICE ACTION (Sideways 25-40 & Uptrend 30-40)...',
           'Price Action scanner stopped. Click "Start Price Action" to start.'
         );
       } catch (e) {
