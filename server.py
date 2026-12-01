@@ -239,11 +239,29 @@ def get_all_spot_usdt_symbols(session: requests.Session, base_url: str) -> List[
     return final_names
 
 
+def _segments_intersect(
+    p1: tuple[float, float],
+    p2: tuple[float, float],
+    q1: tuple[float, float],
+    q2: tuple[float, float],
+) -> bool:
+    """Check if segment p1-p2 intersects segment q1-q2."""
+    def orient(a: tuple[float, float], b: tuple[float, float], c: tuple[float, float]) -> float:
+        return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+
+    o1 = orient(p1, p2, q1)
+    o2 = orient(p1, p2, q2)
+    o3 = orient(q1, q2, p1)
+    o4 = orient(q1, q2, p2)
+
+    return (o1 * o2 < 0) and (o3 * o4 < 0)
+
+
 def _find_1h_divergence(
     df_1h: pd.DataFrame,
     df_30m: pd.DataFrame,
-    min_bars: int = 3,
-    max_bars: int = 60,
+    min_bars: int = 4,
+    max_bars: int = 200,
     rsi_min: float = 25.0,
     rsi_max: float = 40.0,
 ) -> Optional[Dict[str, Any]]:
@@ -255,29 +273,41 @@ def _find_1h_divergence(
     rsi_1h_s = calculate_rsi(df_1h["close"], 14)
     rsi_30m_s = calculate_rsi(df_30m["close"], 14)
 
+    opens = df_1h["open"].to_numpy(dtype=float)
     lows = df_1h["low"].to_numpy(dtype=float)
     closes = df_1h["close"].to_numpy(dtype=float)
     rsis = rsi_1h_s.to_numpy(dtype=float)
 
     live_idx = len(df_1h) - 1
-    prev_bar_idx = len(df_1h) - 2
-
-    live_rsi_1h = float(rsis[live_idx])
-    prev_bar_rsi = float(rsis[prev_bar_idx])
     rsi_30m_now = float(rsi_30m_s.iloc[-1])
-
-    if np.isnan(live_rsi_1h) or np.isnan(prev_bar_rsi) or np.isnan(rsi_30m_now):
-        return None
-
-    if not (rsi_min <= live_rsi_1h <= rsi_max):
-        return None
-
-    if not (rsi_30m_now > live_rsi_1h):
-        return None
 
     curr_low = float(lows[live_idx])
     curr_close = float(closes[live_idx])
-    curr_rsi = live_rsi_1h
+    curr_rsi = float(rsis[live_idx])
+    prev_bar_rsi = float(rsis[live_idx - 1])
+
+    if np.isnan(curr_rsi) or np.isnan(prev_bar_rsi) or np.isnan(rsi_30m_now):
+        return None
+
+    # 1) Current 1H RSI 25 se 40 ke darmiyan + 30m RSI > 1H RSI
+    if not (rsi_min <= curr_rsi <= rsi_max):
+        return None
+    if not (rsi_30m_now > curr_rsi):
+        return None
+
+    # 2) Live candle low bana kar wick de kar upar ja rahi ho + RSI bhi upar move kar raha ho
+    if not (curr_close > curr_low):
+        return None
+    if not (curr_rsi > prev_bar_rsi):
+        return None
+
+    # 3) Higher low ke baad agli movement par foran trigger (zyada door nikal jane se pehle)
+    recent_rsi_slice = rsis[max(2, live_idx - 3) : live_idx]
+    if np.any(np.isnan(recent_rsi_slice)):
+        return None
+    hl_rsi = float(np.min(recent_rsi_slice))
+    if not (curr_rsi > hl_rsi and (curr_rsi - hl_rsi) <= 2.5):
+        return None
 
     start_idx = max(2, live_idx - max_bars)
     end_idx = live_idx - min_bars
@@ -286,6 +316,7 @@ def _find_1h_divergence(
         if np.isnan(rsis[prev_idx]):
             continue
 
+        # Swing Low 1 check
         if not (
             lows[prev_idx] <= lows[prev_idx - 1]
             and lows[prev_idx] <= lows[prev_idx - 2]
@@ -297,27 +328,67 @@ def _find_1h_divergence(
         prev_low = float(lows[prev_idx])
         prev_rsi = float(rsis[prev_idx])
 
-        between_lows = lows[prev_idx + 1 : live_idx]
-        between_rsis = rsis[prev_idx + 1 : live_idx]
-        if len(between_lows) == 0:
+        # Price: curr_low < prev_low (sirf neeche wali falling line)
+        # RSI: hl_rsi > prev_rsi & curr_rsi > prev_rsi (higher low bana kar upar move)
+        if not (curr_low < prev_low and hl_rsi > prev_rsi and curr_rsi > prev_rsi):
             continue
 
-        if curr_low < prev_low and curr_rsi > prev_rsi:
-            clean_price = float(np.min(between_lows)) > curr_low
-            clean_rsi = float(np.min(between_rsis)) >= (prev_rsi - 0.3)
-            if clean_price and clean_rsi:
-                return {
-                    "type": "REGULAR_BULLISH",
-                    "timeframe": "60",
-                    "price": f"{curr_close:.8f}".rstrip("0").rstrip("."),
-                    "rsi_now": f"{live_rsi_1h:.1f}",
-                    "rsi_bottom": f"{curr_rsi:.1f}",
-                    "rsi_prev": f"{prev_rsi:.1f}",
-                    "rsi_30m": f"{rsi_30m_now:.1f}",
-                    "low_now": f"{curr_low:.8f}".rstrip("0").rstrip("."),
-                    "low_prev": f"{prev_low:.8f}".rstrip("0").rstrip("."),
-                    "candles": int(live_idx - prev_idx),
-                }
+        span = float(live_idx - prev_idx)
+        price_line_ok = True
+        rsi_line_ok = True
+
+        for i in range(prev_idx + 1, live_idx):
+            t = (i - prev_idx) / span
+
+            # Koi darmiyani low curr_low se neeche na jaye
+            if lows[i] < curr_low:
+                price_line_ok = False
+                break
+
+            # Falling price trendline par body touch/cross na kare (wick allowed)
+            line_price_i = prev_low + (curr_low - prev_low) * t
+            body_bot_i = min(opens[i], closes[i])
+            body_top_i = max(opens[i], closes[i])
+
+            if body_bot_i <= line_price_i <= body_top_i:
+                price_line_ok = False
+                break
+            if _segments_intersect(
+                (float(i - 1), float(closes[i - 1])),
+                (float(i), float(closes[i])),
+                (float(prev_idx), prev_low),
+                (float(live_idx), curr_low),
+            ):
+                price_line_ok = False
+                break
+
+            # Clear / unbroken RSI trendline (RSI darmiyan mein line ko torr kar neeche na jaye)
+            line_rsi_i = prev_rsi + (curr_rsi - prev_rsi) * t
+            if np.isnan(rsis[i]) or rsis[i] < (line_rsi_i - 0.3):
+                rsi_line_ok = False
+                break
+            if _segments_intersect(
+                (float(i - 1), float(rsis[i - 1])),
+                (float(i), float(rsis[i])),
+                (float(prev_idx), prev_rsi),
+                (float(live_idx), curr_rsi),
+            ):
+                rsi_line_ok = False
+                break
+
+        if price_line_ok and rsi_line_ok:
+            return {
+                "type": "REGULAR_BULLISH",
+                "timeframe": "60",
+                "price": f"{curr_close:.8f}".rstrip("0").rstrip("."),
+                "rsi_now": f"{curr_rsi:.1f}",
+                "rsi_bottom": f"{hl_rsi:.1f}",
+                "rsi_prev": f"{prev_rsi:.1f}",
+                "rsi_30m": f"{rsi_30m_now:.1f}",
+                "low_now": f"{curr_low:.8f}".rstrip("0").rstrip("."),
+                "low_prev": f"{prev_low:.8f}".rstrip("0").rstrip("."),
+                "candles": int(live_idx - prev_idx),
+            }
 
     return None
 
@@ -924,7 +995,7 @@ def dashboard() -> str:
   <div class="wrap">
     <div class="box">
       <div class="box-header">
-        <h2 class="title-div">Dabba 1: 1H Bullish Divergence (1H RSI 25–40 &bull; Price Lower Low &amp; RSI Higher Low &bull; 30m RSI &gt; 1H RSI)</h2>
+        <h2 class="title-div">Dabba 1: 1H Bullish Divergence (4–200 Candles &bull; Wick Rejection &bull; Clear RSI Higher Low 25–40 &bull; 30m RSI &gt; 1H RSI)</h2>
         <div class="controls">
           <button id="btnDivStart" class="btn-start" onclick="controlBox('div', 'start')">Start Divergence</button>
           <button id="btnDivStop" class="btn-stop" onclick="controlBox('div', 'stop')" disabled>Stop Divergence</button>
@@ -1061,7 +1132,7 @@ def dashboard() -> str:
           document.getElementById('divRows'),
           document.getElementById('btnDivStart'),
           document.getElementById('btnDivStop'),
-          'Scanning all Spot USDT coins for 1H Bullish Divergence (25-40 RSI &bull; Lower Low / Higher RSI)...',
+          'Scanning all Spot USDT coins for 1H Bullish Divergence (4–200 Candles • Wick Rejection • Clear RSI 25–40)...',
           'Divergence scanner stopped. Click "Start Divergence" to start.'
         );
         renderSection(
