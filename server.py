@@ -268,16 +268,9 @@ def _find_1h_divergence(
 
     live_rsi_1h = float(rsis[live_idx])
     prev_bar_rsi = float(rsis[prev_bar_idx])
-
     rsi_30m_now = float(rsi_30m_s.iloc[-1])
-    rsi_30m_prev = float(rsi_30m_s.iloc[-2])
 
-    if (
-        np.isnan(live_rsi_1h)
-        or np.isnan(prev_bar_rsi)
-        or np.isnan(rsi_30m_now)
-        or np.isnan(rsi_30m_prev)
-    ):
+    if np.isnan(live_rsi_1h) or np.isnan(prev_bar_rsi) or np.isnan(rsi_30m_now):
         return None
 
     if not (rsi_min <= live_rsi_1h <= rsi_max):
@@ -285,11 +278,8 @@ def _find_1h_divergence(
     if not (live_rsi_1h > prev_bar_rsi):
         return None
 
-    if not (
-        rsi_30m_now > live_rsi_1h
-        and rsi_30m_prev > prev_bar_rsi
-        and rsi_30m_now >= rsi_30m_prev
-    ):
+    # Sirf 30m RSI > 1H RSI check hoga (rising shart hata di gayi hai)
+    if not (rsi_30m_now > live_rsi_1h):
         return None
 
     curr_open = float(opens[live_idx])
@@ -385,7 +375,7 @@ def _find_scanner_v1(
     if df_30m is None or df_30m.empty or len(df_30m) < 25:
         return None
 
-    # 1) Mazboot 1D Uptrend: Price > EMA 50 >= EMA 200 aur EMA 50 upar ja rahi ho
+    # 1) 1D Uptrend: Price > EMA 50 >= EMA 200 aur EMA 50 upar ja rahi ho
     ema_1d_50 = df_1d["close"].ewm(span=50, adjust=False).mean()
     ema_1d_200 = df_1d["close"].ewm(span=200, adjust=False).mean()
 
@@ -403,7 +393,7 @@ def _find_scanner_v1(
     ):
         return None
 
-    # 2) Mazboot 1H Uptrend: Price > EMA 50 >= EMA 200, EMA 50 ka slope upar, aur over-extended na ho
+    # 2) 1H Uptrend: Price > EMA 50 >= EMA 200, EMA 50 ka slope upar, aur over-extended na ho
     ema_1h_50 = df_1h["close"].ewm(span=50, adjust=False).mean()
     ema_1h_200 = df_1h["close"].ewm(span=200, adjust=False).mean()
 
@@ -438,7 +428,7 @@ def _find_scanner_v1(
     if not ha_1h_green:
         return None
 
-    # 4) 30m RSI > 1H RSI aur 30m Smoothed HA Green
+    # 4) 30m RSI > 1H RSI aur 30m Smoothed HA Green (Rising condition removed)
     rsi_30m_s = calculate_rsi(df_30m["close"], 14)
     rsi_30m_now = float(rsi_30m_s.iloc[-1])
     ha_30m = calculate_smoothed_heikin_ashi(df_30m, smooth_len=10)
@@ -483,17 +473,12 @@ def _find_price_action(
     rsi_1h_now = float(rsi_1h_s.iloc[-1])
     rsi_1h_prev = float(rsi_1h_s.iloc[-2])
     rsi_30m_now = float(rsi_30m_s.iloc[-1])
-    rsi_30m_prev = float(rsi_30m_s.iloc[-2])
 
-    if (
-        np.isnan(rsi_1h_now)
-        or np.isnan(rsi_1h_prev)
-        or np.isnan(rsi_30m_now)
-        or np.isnan(rsi_30m_prev)
-    ):
+    if np.isnan(rsi_1h_now) or np.isnan(rsi_1h_prev) or np.isnan(rsi_30m_now):
         return None
 
-    if not (rsi_30m_now > rsi_1h_now and rsi_30m_now >= rsi_30m_prev):
+    # Sirf 30m RSI > 1H RSI check hoga (rising shart hata di gayi hai)
+    if not (rsi_30m_now > rsi_1h_now):
         return None
 
     if not (rsi_1h_now > rsi_1h_prev):
@@ -975,7 +960,7 @@ def dashboard() -> str:
   <div class="wrap">
     <div class="box">
       <div class="box-header">
-        <h2 class="title-div">Dabba 1: 1H Bullish Divergence (1H RSI &le; 40 &bull; Strict 30m RSI &gt; 1H RSI &amp; Rising)</h2>
+        <h2 class="title-div">Dabba 1: 1H Bullish Divergence (1H RSI &le; 40 &bull; 30m RSI &gt; 1H RSI)</h2>
         <div class="controls">
           <button id="btnDivStart" class="btn-start" onclick="controlBox('div', 'start')">Start Divergence</button>
           <button id="btnDivStop" class="btn-stop" onclick="controlBox('div', 'stop')" disabled>Stop Divergence</button>
@@ -1112,7 +1097,7 @@ def dashboard() -> str:
           document.getElementById('divRows'),
           document.getElementById('btnDivStart'),
           document.getElementById('btnDivStop'),
-          'Scanning all Spot USDT coins for 1H Bullish Divergence (Strict 30m RSI > 1H RSI)...',
+          'Scanning all Spot USDT coins for 1H Bullish Divergence (30m RSI > 1H RSI)...',
           'Divergence scanner stopped. Click "Start Divergence" to start.'
         );
         renderSection(
