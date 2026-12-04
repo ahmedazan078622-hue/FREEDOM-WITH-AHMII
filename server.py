@@ -26,8 +26,8 @@ MIN_QUOTE_VOLUME = float(os.getenv("MIN_QUOTE_VOLUME", "0"))
 SCAN_WORKERS = int(os.getenv("SCAN_WORKERS", "4"))
 SYMBOL_CACHE_TTL_SEC = int(os.getenv("SYMBOL_CACHE_TTL_SEC", "900"))
 ALLOW_STOCK_BUSDT = os.getenv("ALLOW_STOCK_BUSDT", "false").lower() == "true"
-MIN_COIN_AGE_DAYS = int(os.getenv("MIN_COIN_AGE_DAYS", "75"))  # ~2.5 months old
-MIN_ACTIVE_PAIRS = int(os.getenv("MIN_ACTIVE_PAIRS", "3"))     # At least 3 pairs on Binance
+MIN_COIN_AGE_DAYS = int(os.getenv("MIN_COIN_AGE_DAYS", "75"))
+MIN_ACTIVE_PAIRS = int(os.getenv("MIN_ACTIVE_PAIRS", "3"))
 PKT_TZ = timezone(timedelta(hours=5))
 
 BLOCKED_BASES = {
@@ -77,9 +77,8 @@ _symbol_cache_lock = threading.Lock()
 _cached_symbols: List[str] = []
 _cached_symbols_ts: float = 0.0
 
-# Cache for Exchange Metadata (Pair counts & Age verification)
 _meta_cache_lock = threading.Lock()
-_cached_eligible_gainer_bases: Dict[str, int] = {}  # baseAsset -> active pair count
+_cached_eligible_gainer_bases: Dict[str, int] = {}
 _cached_meta_ts: float = 0.0
 _verified_old_symbols: Set[str] = set()
 _too_new_symbols: Set[str] = set()
@@ -437,12 +436,6 @@ def _div_loop() -> None:
 
 # ==================== GAINERS SCANNER LOGIC ====================
 def _get_eligible_gainer_bases(session: requests.Session, spot_url: str) -> Dict[str, int]:
-    """
-    Returns {baseAsset: active_pair_count} for coins that:
-    1) Are actively TRADING on Spot
-    2) Have >= MIN_ACTIVE_PAIRS (3 pairs) on Binance Spot
-    3) Are not marked as delisting/restricted
-    """
     global _cached_eligible_gainer_bases, _cached_meta_ts
     now_ts = time.time()
 
@@ -486,10 +479,6 @@ def _get_eligible_gainer_bases(session: requests.Session, spot_url: str) -> Dict
 
 
 def _get_all_usdt_gainers(session: requests.Session, spot_url: str) -> List[Dict[str, Any]]:
-    """
-    Fetches all Binance Spot USDT pairs with positive 24h price change (Gainers),
-    sorted from highest % gain to lowest.
-    """
     eligible_bases = _get_eligible_gainer_bases(session, spot_url)
 
     resp = session.get(f"{spot_url}/api/v3/ticker/24hr", timeout=20)
@@ -512,7 +501,6 @@ def _get_all_usdt_gainers(session: requests.Session, spot_url: str) -> List[Dict
         except (ValueError, TypeError):
             continue
 
-        # Must be a Gainer (> 0% in 24h) and have valid price
         if pct_change <= 0.0 or last_price <= 0.0:
             continue
         if q_vol < MIN_QUOTE_VOLUME:
@@ -525,7 +513,6 @@ def _get_all_usdt_gainers(session: requests.Session, spot_url: str) -> List[Dict
             "pair_count": eligible_bases[base],
         })
 
-    # Sort highest gainers first
     gainers.sort(key=lambda x: x["pct_change"], reverse=True)
     if MAX_SYMBOLS > 0:
         gainers = gainers[:MAX_SYMBOLS]
@@ -537,12 +524,6 @@ def _check_coin_age_and_1d_trend(
     symbol: str,
     spot_url: str,
 ) -> Tuple[bool, bool, float]:
-    """
-    Checks:
-    1) Coin age >= MIN_COIN_AGE_DAYS (75 days ~ 2.5 months)
-    2) 1D Trend UP: Close > EMA20 > EMA50 and 1D RSI > 50
-    Returns (is_old_enough, is_1d_trend_up, rsi_1d)
-    """
     df_1d = fetch_klines(session, symbol, "1d", spot_url, limit=100)
     if df_1d is None or df_1d.empty or len(df_1d) < MIN_COIN_AGE_DAYS:
         with _meta_cache_lock:
@@ -574,14 +555,12 @@ def _scan_gainer_one_symbol(item: Dict[str, Any], spot_url: str) -> Optional[Dic
     session = requests.Session()
     session.headers.update({"User-Agent": "FreedomWithAhmiiScanner/1.0"})
     try:
-        # 1) Age check + 1D Trend UP check
         is_old, is_1d_up, rsi_1d = _check_coin_age_and_1d_trend(session, symbol, spot_url)
         if not is_old or not is_1d_up:
             return None
 
         time.sleep(0.04)
 
-        # 2) Fetch 1H and 30m klines
         df_1h = fetch_klines(session, symbol, "1h", spot_url, limit=120)
         time.sleep(0.04)
         df_30m = fetch_klines(session, symbol, "30m", spot_url, limit=100)
@@ -591,7 +570,6 @@ def _scan_gainer_one_symbol(item: Dict[str, Any], spot_url: str) -> Optional[Dic
         if df_30m is None or df_30m.empty or len(df_30m) < 20:
             return None
 
-        # 3) 1H Trend UP check: Close > EMA20 > EMA50
         close_1h = df_1h["close"]
         ema20_1h = float(close_1h.ewm(span=20, adjust=False).mean().iloc[-1])
         ema50_1h = float(close_1h.ewm(span=50, adjust=False).mean().iloc[-1])
@@ -610,15 +588,10 @@ def _scan_gainer_one_symbol(item: Dict[str, Any], spot_url: str) -> Optional[Dic
         if any(np.isnan(v) for v in (curr_rsi_1h, prev_rsi_1h, curr_rsi_30m)):
             return None
 
-        # Condition A: 1H RSI between 53 and 56
         if not (53.0 <= curr_rsi_1h <= 56.0):
             return None
-
-        # Condition B: 1H RSI rising from bottom to top (not falling)
         if not (curr_rsi_1h > prev_rsi_1h):
             return None
-
-        # Condition C: 30m RSI > 1H RSI
         if not (curr_rsi_30m > curr_rsi_1h):
             return None
 
@@ -846,7 +819,6 @@ def dashboard() -> str:
 </head>
 <body>
   <div class="wrap">
-    <!-- BOX 1: 1H BULLISH DIVERGENCE -->
     <div class="box">
       <div class="box-header">
         <h2 class="title-div">1H Bullish Divergence (Clean Price &amp; RSI Trendlines &bull; 1H RSI 25–40 &bull; 30m RSI &gt; 1H RSI)</h2>
@@ -870,7 +842,6 @@ def dashboard() -> str:
       </table>
     </div>
 
-    <!-- BOX 2: BINANCE USDT GAINERS -->
     <div class="box">
       <div class="box-header">
         <h2 class="title-gain">Binance USDT Gainers (1D &amp; 1H Trend UP &bull; 1H RSI 53–56 Rising &bull; 30m RSI &gt; 1H RSI &bull; &ge;3 Pairs &bull; Old Coins)</h2>
