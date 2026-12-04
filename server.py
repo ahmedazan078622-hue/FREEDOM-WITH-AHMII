@@ -1,8 +1,11 @@
+import json
+import math
 import os
 import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
 
@@ -11,7 +14,7 @@ import pandas as pd
 import requests
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 # ==================== CONFIGURATION ====================
 MARKET_TYPE = os.getenv("MARKET_TYPE", "SPOT").upper()
@@ -35,14 +38,6 @@ BLOCKED_BASES = {
     "PYUSD", "USDP", "EUR", "GBP", "BRL", "AEUR", "EURI",
 }
 LEVERAGE_SUFFIX_RE = re.compile(r"(UP|DOWN|BULL|BEAR|\d+[LS])$", re.IGNORECASE)
-
-app = FastAPI(title="Freedom With Ahmii - Divergence & Gainers Scanner")
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
 
 # --- Divergence Control & State ---
 _stop_div = threading.Event()
@@ -82,6 +77,52 @@ _cached_eligible_gainer_bases: Dict[str, int] = {}
 _cached_meta_ts: float = 0.0
 _verified_old_symbols: Set[str] = set()
 _too_new_symbols: Set[str] = set()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    yield
+    _stop_div.set()
+    _stop_gain.set()
+
+
+app = FastAPI(
+    title="Freedom With Ahmii - Divergence & Gainers Scanner",
+    lifespan=lifespan,
+)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+def _sanitize_for_json(obj: Any) -> Any:
+    """Prevents 500 Internal Server Error caused by NaN or Inf floats in JSONResponse."""
+    if isinstance(obj, float):
+        if math.isnan(obj) or math.isinf(obj):
+            return 0.0
+        return obj
+    if isinstance(obj, (np.floating, np.integer)):
+        val = obj.item()
+        if isinstance(val, float) and (math.isnan(val) or math.isinf(val)):
+            return 0.0
+        return val
+    if isinstance(obj, dict):
+        return {str(k): _sanitize_for_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_for_json(v) for v in obj]
+    return obj
+
+
+def safe_json_response(content: Any, status_code: int = 200) -> Response:
+    cleaned = _sanitize_for_json(content)
+    return Response(
+        content=json.dumps(cleaned, ensure_ascii=False),
+        media_type="application/json",
+        status_code=status_code,
+    )
 
 
 def is_allowed_spot_usdt_symbol(symbol: str) -> bool:
@@ -128,7 +169,7 @@ def fetch_klines(
     )
     resp.raise_for_status()
     raw = resp.json()
-    if not raw:
+    if not raw or not isinstance(raw, list):
         return pd.DataFrame()
 
     cols = [
@@ -138,6 +179,7 @@ def fetch_klines(
     df = pd.DataFrame(raw, columns=cols)
     for col in ["open", "high", "low", "close", "volume"]:
         df[col] = pd.to_numeric(df[col], errors="coerce")
+    df.dropna(subset=["open", "high", "low", "close"], inplace=True)
     return df
 
 
@@ -187,7 +229,7 @@ def get_all_spot_usdt_symbols(session: requests.Session, base_url: str) -> List[
             q_vol = float(t.get("quoteVolume", 0.0))
         except (ValueError, TypeError):
             q_vol = 0.0
-        if q_vol >= MIN_QUOTE_VOLUME:
+        if math.isfinite(q_vol) and q_vol >= MIN_QUOTE_VOLUME:
             valid.append((sym, q_vol))
     valid.sort(key=lambda x: x[1], reverse=True)
     names = [s[0] for s in valid]
@@ -308,7 +350,7 @@ def _find_1h_divergence(
     curr_close = float(closes[live_idx])
     curr_rsi = float(rsis[live_idx])
 
-    if np.isnan(curr_rsi) or np.isnan(rsi_30m_now):
+    if not all(math.isfinite(v) for v in (curr_low, curr_close, curr_rsi, rsi_30m_now)):
         return None
 
     if not (rsi_min <= curr_rsi <= rsi_max):
@@ -371,7 +413,7 @@ def _scan_div_one_symbol(symbol: str, base_url: str) -> Optional[Dict[str, Any]]
         sig["symbol"] = symbol
         sig["market"] = MARKET_TYPE
         sig["detected_at"] = format_pkt_time(now_dt)
-        sig["created_ts"] = now_dt.timestamp()
+        sig["created_ts"] = float(now_dt.timestamp())
         return sig
     except Exception:
         return None
@@ -423,7 +465,7 @@ def _div_loop() -> None:
 
         except Exception as exc:
             with _state_lock:
-                _div_status["last_scan_pkt"] = f"Error: {exc}"
+                _div_status["last_scan_pkt"] = f"Error: {str(exc)}"
 
         if SCAN_INTERVAL_SEC > 0 and not _stop_div.is_set():
             _stop_div.wait(SCAN_INTERVAL_SEC)
@@ -501,6 +543,8 @@ def _get_all_usdt_gainers(session: requests.Session, spot_url: str) -> List[Dict
         except (ValueError, TypeError):
             continue
 
+        if not all(math.isfinite(v) for v in (pct_change, last_price, q_vol)):
+            continue
         if pct_change <= 0.0 or last_price <= 0.0:
             continue
         if q_vol < MIN_QUOTE_VOLUME:
@@ -539,6 +583,9 @@ def _check_coin_age_and_1d_trend(
     curr_close_1d = float(close_1d.iloc[-1])
     rsi_1d = float(calculate_rsi(close_1d, 14).iloc[-1])
 
+    if not all(math.isfinite(v) for v in (ema20_1d, ema50_1d, curr_close_1d, rsi_1d)):
+        return True, False, 0.0
+
     is_1d_up = (curr_close_1d > ema20_1d > ema50_1d) and (rsi_1d > 50.0)
     return True, is_1d_up, rsi_1d
 
@@ -555,14 +602,12 @@ def _scan_gainer_one_symbol(item: Dict[str, Any], spot_url: str) -> Optional[Dic
     session = requests.Session()
     session.headers.update({"User-Agent": "FreedomWithAhmiiScanner/1.0"})
     try:
-        # 1) Age check + 1D Trend UP check
         is_old, is_1d_up, rsi_1d = _check_coin_age_and_1d_trend(session, symbol, spot_url)
         if not is_old or not is_1d_up:
             return None
 
         time.sleep(0.04)
 
-        # 2) Fetch 1H and 30m klines
         df_1h = fetch_klines(session, symbol, "1h", spot_url, limit=120)
         time.sleep(0.04)
         df_30m = fetch_klines(session, symbol, "30m", spot_url, limit=100)
@@ -572,7 +617,6 @@ def _scan_gainer_one_symbol(item: Dict[str, Any], spot_url: str) -> Optional[Dic
         if df_30m is None or df_30m.empty or len(df_30m) < 20:
             return None
 
-        # 3) 1H Trend UP check: Close > EMA20 > EMA50
         close_1h = df_1h["close"]
         ema20_1h = float(close_1h.ewm(span=20, adjust=False).mean().iloc[-1])
         ema50_1h = float(close_1h.ewm(span=50, adjust=False).mean().iloc[-1])
@@ -588,7 +632,7 @@ def _scan_gainer_one_symbol(item: Dict[str, Any], spot_url: str) -> Optional[Dic
         prev_rsi_1h = float(rsi_1h_s.iloc[-2])
         curr_rsi_30m = float(rsi_30m_s.iloc[-1])
 
-        if any(np.isnan(v) for v in (curr_rsi_1h, prev_rsi_1h, curr_rsi_30m)):
+        if not all(math.isfinite(v) for v in (curr_rsi_1h, prev_rsi_1h, curr_rsi_30m, curr_close)):
             return None
 
         if not (53.0 <= curr_rsi_1h <= 56.0):
@@ -609,7 +653,7 @@ def _scan_gainer_one_symbol(item: Dict[str, Any], spot_url: str) -> Optional[Dic
             "rsi_30m": f"{curr_rsi_30m:.1f}",
             "pairs_count": int(item["pair_count"]),
             "detected_at": format_pkt_time(now_dt),
-            "created_ts": now_dt.timestamp(),
+            "created_ts": float(now_dt.timestamp()),
         }
     except Exception:
         return None
@@ -661,7 +705,7 @@ def _gainers_loop() -> None:
 
         except Exception as exc:
             with _state_lock:
-                _gain_status["last_scan_pkt"] = f"Error: {exc}"
+                _gain_status["last_scan_pkt"] = f"Error: {str(exc)}"
 
         if SCAN_INTERVAL_SEC > 0 and not _stop_gain.is_set():
             _stop_gain.wait(SCAN_INTERVAL_SEC)
@@ -673,111 +717,135 @@ def _gainers_loop() -> None:
 
 
 # ==================== FASTAPI ENDPOINTS ====================
-@app.on_event("shutdown")
-def on_shutdown() -> None:
-    _stop_div.set()
-    _stop_gain.set()
-
-
 @app.post("/api/div/start")
-def start_div() -> JSONResponse:
+def start_div() -> Response:
     global _thread_div
-    with _control_lock:
-        if _thread_div is not None and _thread_div.is_alive():
-            return JSONResponse({"ok": True, "message": "Divergence scanner already running"})
-        _stop_div.clear()
-        with _state_lock:
-            _div_status["is_running"] = True
-            _div_status["scanned_pairs"] = 0
-            _div_status["total_pairs"] = 0
-            _div_status["last_scan_pkt"] = "Starting Divergence scan..."
-        _thread_div = threading.Thread(target=_div_loop, daemon=True)
-        _thread_div.start()
-    return JSONResponse({"ok": True, "message": "Divergence scanner started"})
+    try:
+        with _control_lock:
+            if _thread_div is not None and _thread_div.is_alive():
+                return safe_json_response({"ok": True, "message": "Divergence scanner already running"})
+            _stop_div.clear()
+            with _state_lock:
+                _div_status["is_running"] = True
+                _div_status["scanned_pairs"] = 0
+                _div_status["total_pairs"] = 0
+                _div_status["last_scan_pkt"] = "Starting Divergence scan..."
+            _thread_div = threading.Thread(target=_div_loop, daemon=True)
+            _thread_div.start()
+        return safe_json_response({"ok": True, "message": "Divergence scanner started"})
+    except Exception as exc:
+        return safe_json_response({"ok": False, "error": str(exc)}, status_code=500)
 
 
 @app.post("/api/div/stop")
-def stop_div() -> JSONResponse:
-    with _control_lock:
-        _stop_div.set()
-        with _state_lock:
-            _div_status["is_running"] = False
-            _div_status["last_scan_pkt"] = "Stopping..."
-    return JSONResponse({"ok": True, "message": "Divergence scanner stopped"})
+def stop_div() -> Response:
+    try:
+        with _control_lock:
+            _stop_div.set()
+            with _state_lock:
+                _div_status["is_running"] = False
+                _div_status["last_scan_pkt"] = "Stopping..."
+        return safe_json_response({"ok": True, "message": "Divergence scanner stopped"})
+    except Exception as exc:
+        return safe_json_response({"ok": False, "error": str(exc)}, status_code=500)
 
 
 @app.post("/api/div/clear")
-def clear_div() -> JSONResponse:
-    with _state_lock:
-        _div_signals_map.clear()
-        _div_status["total_signals"] = 0
-    return JSONResponse({"ok": True, "message": "Divergence signals cleared"})
+def clear_div() -> Response:
+    try:
+        with _state_lock:
+            _div_signals_map.clear()
+            _div_status["total_signals"] = 0
+        return safe_json_response({"ok": True, "message": "Divergence signals cleared"})
+    except Exception as exc:
+        return safe_json_response({"ok": False, "error": str(exc)}, status_code=500)
 
 
 @app.post("/api/gain/start")
-def start_gain() -> JSONResponse:
+def start_gain() -> Response:
     global _thread_gain
-    with _control_lock:
-        if _thread_gain is not None and _thread_gain.is_alive():
-            return JSONResponse({"ok": True, "message": "Gainers scanner already running"})
-        _stop_gain.clear()
-        with _state_lock:
-            _gain_status["is_running"] = True
-            _gain_status["scanned_pairs"] = 0
-            _gain_status["total_pairs"] = 0
-            _gain_status["last_scan_pkt"] = "Starting Gainers scan..."
-        _thread_gain = threading.Thread(target=_gainers_loop, daemon=True)
-        _thread_gain.start()
-    return JSONResponse({"ok": True, "message": "Gainers scanner started"})
+    try:
+        with _control_lock:
+            if _thread_gain is not None and _thread_gain.is_alive():
+                return safe_json_response({"ok": True, "message": "Gainers scanner already running"})
+            _stop_gain.clear()
+            with _state_lock:
+                _gain_status["is_running"] = True
+                _gain_status["scanned_pairs"] = 0
+                _gain_status["total_pairs"] = 0
+                _gain_status["last_scan_pkt"] = "Starting Gainers scan..."
+            _thread_gain = threading.Thread(target=_gainers_loop, daemon=True)
+            _thread_gain.start()
+        return safe_json_response({"ok": True, "message": "Gainers scanner started"})
+    except Exception as exc:
+        return safe_json_response({"ok": False, "error": str(exc)}, status_code=500)
 
 
 @app.post("/api/gain/stop")
-def stop_gain() -> JSONResponse:
-    with _control_lock:
-        _stop_gain.set()
-        with _state_lock:
-            _gain_status["is_running"] = False
-            _gain_status["last_scan_pkt"] = "Stopping..."
-    return JSONResponse({"ok": True, "message": "Gainers scanner stopped"})
+def stop_gain() -> Response:
+    try:
+        with _control_lock:
+            _stop_gain.set()
+            with _state_lock:
+                _gain_status["is_running"] = False
+                _gain_status["last_scan_pkt"] = "Stopping..."
+        return safe_json_response({"ok": True, "message": "Gainers scanner stopped"})
+    except Exception as exc:
+        return safe_json_response({"ok": False, "error": str(exc)}, status_code=500)
 
 
 @app.post("/api/gain/clear")
-def clear_gain() -> JSONResponse:
-    with _state_lock:
-        _gain_signals_map.clear()
-        _gain_status["total_signals"] = 0
-    return JSONResponse({"ok": True, "message": "Gainers signals cleared"})
+def clear_gain() -> Response:
+    try:
+        with _state_lock:
+            _gain_signals_map.clear()
+            _gain_status["total_signals"] = 0
+        return safe_json_response({"ok": True, "message": "Gainers signals cleared"})
+    except Exception as exc:
+        return safe_json_response({"ok": False, "error": str(exc)}, status_code=500)
 
 
 @app.get("/health")
-def health() -> Dict[str, Any]:
-    with _state_lock:
-        return {
-            "ok": True,
-            "divergence": dict(_div_status),
-            "gainers": dict(_gain_status),
-        }
+def health() -> Response:
+    try:
+        with _state_lock:
+            payload = {
+                "ok": True,
+                "divergence": dict(_div_status),
+                "gainers": dict(_gain_status),
+            }
+        return safe_json_response(payload)
+    except Exception as exc:
+        return safe_json_response({"ok": False, "error": str(exc)}, status_code=500)
 
 
 @app.get("/api/signals")
-def api_signals() -> JSONResponse:
-    with _state_lock:
+def api_signals() -> Response:
+    try:
+        with _state_lock:
+            div_values = list(_div_signals_map.values())
+            gain_values = list(_gain_signals_map.values())
+            div_st = dict(_div_status)
+            gain_st = dict(_gain_status)
+
         div_list = sorted(
-            _div_signals_map.values(),
-            key=lambda x: x.get("created_ts", 0.0),
+            div_values,
+            key=lambda x: float(x.get("created_ts") or 0.0),
             reverse=True,
         )
         gain_list = sorted(
-            _gain_signals_map.values(),
-            key=lambda x: x.get("created_ts", 0.0),
+            gain_values,
+            key=lambda x: float(x.get("created_ts") or 0.0),
             reverse=True,
         )
-        return JSONResponse(
-            content={
-                "divergence": {"status": dict(_div_status), "signals": div_list},
-                "gainers": {"status": dict(_gain_status), "signals": gain_list},
+        return safe_json_response(
+            {
+                "divergence": {"status": div_st, "signals": div_list},
+                "gainers": {"status": gain_st, "signals": gain_list},
             }
         )
+    except Exception as exc:
+        return safe_json_response({"ok": False, "error": str(exc)}, status_code=500)
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -974,11 +1042,14 @@ def dashboard() -> str:
       try {
         const res = await fetch('/api/signals');
         const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.error || `HTTP ${res.status}`);
+        }
         renderDivSection(data.divergence);
         renderGainSection(data.gainers);
       } catch (e) {
-        document.getElementById('divStatus').textContent = 'Connection error, retrying...';
-        document.getElementById('gainStatus').textContent = 'Connection error, retrying...';
+        document.getElementById('divStatus').textContent = 'Connection error: ' + e.message;
+        document.getElementById('gainStatus').textContent = 'Connection error: ' + e.message;
       }
     }
 
