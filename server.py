@@ -532,27 +532,34 @@ def _get_all_usdt_gainers(session: requests.Session, spot_url: str) -> List[Dict
     return gainers
 
 
-def _is_coin_old_enough(session: requests.Session, symbol: str, spot_url: str) -> bool:
+def _check_coin_age_and_1d_trend(
+    session: requests.Session,
+    symbol: str,
+    spot_url: str,
+) -> Tuple[bool, bool, float]:
     """
-    Checks if the coin has at least MIN_COIN_AGE_DAYS (75 days ~ 2.5 months) of daily history.
-    Caches result so daily candles are only checked once per coin.
+    Checks:
+    1) Coin age >= MIN_COIN_AGE_DAYS (75 days ~ 2.5 months)
+    2) 1D Trend UP: Close > EMA20 > EMA50 and 1D RSI > 50
+    Returns (is_old_enough, is_1d_trend_up, rsi_1d)
     """
-    with _meta_cache_lock:
-        if symbol in _verified_old_symbols:
-            return True
-        if symbol in _too_new_symbols:
-            return False
-
-    df_1d = fetch_klines(session, symbol, "1d", spot_url, limit=MIN_COIN_AGE_DAYS + 5)
-    is_old = (df_1d is not None and not df_1d.empty and len(df_1d) >= MIN_COIN_AGE_DAYS)
-
-    with _meta_cache_lock:
-        if is_old:
-            _verified_old_symbols.add(symbol)
-        else:
+    df_1d = fetch_klines(session, symbol, "1d", spot_url, limit=100)
+    if df_1d is None or df_1d.empty or len(df_1d) < MIN_COIN_AGE_DAYS:
+        with _meta_cache_lock:
             _too_new_symbols.add(symbol)
+        return False, False, 0.0
 
-    return is_old
+    with _meta_cache_lock:
+        _verified_old_symbols.add(symbol)
+
+    close_1d = df_1d["close"]
+    ema20_1d = float(close_1d.ewm(span=20, adjust=False).mean().iloc[-1])
+    ema50_1d = float(close_1d.ewm(span=50, adjust=False).mean().iloc[-1])
+    curr_close_1d = float(close_1d.iloc[-1])
+    rsi_1d = float(calculate_rsi(close_1d, 14).iloc[-1])
+
+    is_1d_up = (curr_close_1d > ema20_1d > ema50_1d) and (rsi_1d > 50.0)
+    return True, is_1d_up, rsi_1d
 
 
 def _scan_gainer_one_symbol(item: Dict[str, Any], spot_url: str) -> Optional[Dict[str, Any]]:
@@ -560,30 +567,45 @@ def _scan_gainer_one_symbol(item: Dict[str, Any], spot_url: str) -> Optional[Dic
     if _stop_gain.is_set():
         return None
 
+    with _meta_cache_lock:
+        if symbol in _too_new_symbols:
+            return None
+
     session = requests.Session()
     session.headers.update({"User-Agent": "FreedomWithAhmiiScanner/1.0"})
     try:
-        # 1) Age check: Must be >= ~2.5 months old (not a brand new listing)
-        if not _is_coin_old_enough(session, symbol, spot_url):
+        # 1) Age check + 1D Trend UP check
+        is_old, is_1d_up, rsi_1d = _check_coin_age_and_1d_trend(session, symbol, spot_url)
+        if not is_old or not is_1d_up:
             return None
+
+        time.sleep(0.04)
 
         # 2) Fetch 1H and 30m klines
         df_1h = fetch_klines(session, symbol, "1h", spot_url, limit=120)
         time.sleep(0.04)
         df_30m = fetch_klines(session, symbol, "30m", spot_url, limit=100)
 
-        if df_1h is None or df_1h.empty or len(df_1h) < 25:
+        if df_1h is None or df_1h.empty or len(df_1h) < 55:
             return None
         if df_30m is None or df_30m.empty or len(df_30m) < 20:
             return None
 
-        rsi_1h_s = calculate_rsi(df_1h["close"], 14)
+        # 3) 1H Trend UP check: Close > EMA20 > EMA50
+        close_1h = df_1h["close"]
+        ema20_1h = float(close_1h.ewm(span=20, adjust=False).mean().iloc[-1])
+        ema50_1h = float(close_1h.ewm(span=50, adjust=False).mean().iloc[-1])
+        curr_close = float(close_1h.iloc[-1])
+
+        if not (curr_close > ema20_1h > ema50_1h):
+            return None
+
+        rsi_1h_s = calculate_rsi(close_1h, 14)
         rsi_30m_s = calculate_rsi(df_30m["close"], 14)
 
         curr_rsi_1h = float(rsi_1h_s.iloc[-1])
         prev_rsi_1h = float(rsi_1h_s.iloc[-2])
         curr_rsi_30m = float(rsi_30m_s.iloc[-1])
-        curr_close = float(df_1h["close"].iloc[-1])
 
         if any(np.isnan(v) for v in (curr_rsi_1h, prev_rsi_1h, curr_rsi_30m)):
             return None
@@ -605,6 +627,7 @@ def _scan_gainer_one_symbol(item: Dict[str, Any], spot_url: str) -> Optional[Dic
             "symbol": symbol,
             "price": f"{curr_close:.8f}".rstrip("0").rstrip("."),
             "change_24h": f"+{item['pct_change']:.2f}%",
+            "rsi_1d": f"{rsi_1d:.1f}",
             "rsi_1h_prev": f"{prev_rsi_1h:.1f}",
             "rsi_1h_now": f"{curr_rsi_1h:.1f}",
             "rsi_30m": f"{curr_rsi_30m:.1f}",
@@ -814,6 +837,7 @@ def dashboard() -> str:
     .badge { padding: 3px 7px; border-radius: 6px; font-size: 0.75rem; font-weight: 700; }
     .reg { background: #064e3b; color: #6ee7b7; }
     .gain-badge { background: #065f46; color: #a7f3d0; }
+    .trend-badge { background: #1e3a8a; color: #93c5fd; }
     .candles-pill { background: #1f2937; color: #fbbf24; padding: 2px 7px; border-radius: 6px; font-weight: 600; font-size: 0.78rem; }
     .sym-link { color: #f8fafc; text-decoration: none; font-weight: 700; }
     .sym-link:hover { color: #38bdf8; text-decoration: underline; }
@@ -849,7 +873,7 @@ def dashboard() -> str:
     <!-- BOX 2: BINANCE USDT GAINERS -->
     <div class="box">
       <div class="box-header">
-        <h2 class="title-gain">Binance USDT Gainers (1H RSI 53–56 Rising &bull; 30m RSI &gt; 1H RSI &bull; &ge;3 Pairs &bull; Old Coins)</h2>
+        <h2 class="title-gain">Binance USDT Gainers (1D &amp; 1H Trend UP &bull; 1H RSI 53–56 Rising &bull; 30m RSI &gt; 1H RSI &bull; &ge;3 Pairs &bull; Old Coins)</h2>
         <div class="controls">
           <button id="btnGainStart" class="btn-start" onclick="controlBox('gain', 'start')">Start Gainers</button>
           <button id="btnGainStop" class="btn-stop" onclick="controlBox('gain', 'stop')" disabled>Stop Gainers</button>
@@ -860,12 +884,12 @@ def dashboard() -> str:
       <table>
         <thead>
           <tr>
-            <th>Symbol</th><th>24h Gain</th><th>Price</th><th>1H RSI (Prev &rarr; Now)</th>
-            <th>30m RSI</th><th>Active Pairs</th><th>Detected (PKT)</th>
+            <th>Symbol</th><th>24h Gain</th><th>Price</th><th>Trend</th><th>1D RSI</th>
+            <th>1H RSI (Prev &rarr; Now)</th><th>30m RSI</th><th>Active Pairs</th><th>Detected (PKT)</th>
           </tr>
         </thead>
         <tbody id="gainRows">
-          <tr><td colspan="7" class="empty">Click "Start Gainers" to scan all Binance Spot USDT Gainers.</td></tr>
+          <tr><td colspan="9" class="empty">Click "Start Gainers" to scan all Binance Spot USDT Gainers.</td></tr>
         </tbody>
       </table>
     </div>
@@ -948,9 +972,9 @@ def dashboard() -> str:
 
       const rowsEl = document.getElementById('gainRows');
       if (!signals.length) {
-        rowsEl.innerHTML = `<tr><td colspan="7" class="empty">${
+        rowsEl.innerHTML = `<tr><td colspan="9" class="empty">${
           running
-            ? 'Scanning all Binance Spot USDT Gainers (1H RSI 53–56 Rising • 30m RSI > 1H RSI • ≥3 Pairs • Old Coins)...'
+            ? 'Scanning all Binance Spot USDT Gainers (1D & 1H Trend UP • 1H RSI 53–56 Rising • 30m RSI > 1H RSI • ≥3 Pairs • Old Coins)...'
             : 'Gainers scanner stopped. Click "Start Gainers" to start.'
         }</td></tr>`;
         return;
@@ -962,6 +986,8 @@ def dashboard() -> str:
           <td><a class="sym-link" href="${chartUrl}" target="_blank" rel="noopener">${s.symbol} &#8599;</a></td>
           <td><span class="badge gain-badge">${s.change_24h}</span></td>
           <td>$${s.price}</td>
+          <td><span class="badge trend-badge">1D &amp; 1H UP</span></td>
+          <td><strong>${s.rsi_1d || '-'}</strong></td>
           <td>${s.rsi_1h_prev} &rarr; <strong>${s.rsi_1h_now}</strong></td>
           <td><strong>${s.rsi_30m}</strong></td>
           <td><span class="candles-pill">${s.pairs_count} Pairs</span></td>
