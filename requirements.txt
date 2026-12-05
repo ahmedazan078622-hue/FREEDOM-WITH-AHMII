@@ -1,5 +1,7 @@
-fastapi==0.110.0`
+fastapi==0.110.0
 uvicorn
 requests
 pandas
 numpy
+opentelemetry-api==1.22.0
+opentelemetry-sdk==1.22.0
