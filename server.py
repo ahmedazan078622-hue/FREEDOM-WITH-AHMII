@@ -83,7 +83,12 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Freedom With Ahmii Scanner", lifespan=lifespan)
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 def _clean_num(val: Any) -> Any:
@@ -152,7 +157,12 @@ def is_smoothed_heikin_ashi_green(df: pd.DataFrame, smooth_len: int = HA_SMOOTH_
     return bool(math.isfinite(ha_open_sm) and math.isfinite(ha_close_sm) and ha_close_sm >= ha_open_sm)
 
 
-def _spot_get(session: requests.Session, path: str, params: Optional[Dict[str, Any]] = None, timeout: int = 15) -> Any:
+def _spot_get(
+    session: requests.Session,
+    path: str,
+    params: Optional[Dict[str, Any]] = None,
+    timeout: int = 15,
+) -> Any:
     last_err: Optional[Exception] = None
     for url in SPOT_APIS:
         try:
@@ -166,16 +176,34 @@ def _spot_get(session: requests.Session, path: str, params: Optional[Dict[str, A
     return None
 
 
-def fetch_klines(session: requests.Session, symbol: str, interval: str, base_url: str = "https://data-api.binance.vision", limit: int = 150) -> pd.DataFrame:
+def fetch_klines(
+    session: requests.Session,
+    symbol: str,
+    interval: str,
+    base_url: str = "https://data-api.binance.vision",
+    limit: int = 150,
+) -> pd.DataFrame:
     if "fapi." in base_url:
-        r = session.get(f"{base_url}/fapi/v1/klines", params={"symbol": symbol, "interval": interval, "limit": limit}, timeout=12)
+        r = session.get(
+            f"{base_url}/fapi/v1/klines",
+            params={"symbol": symbol, "interval": interval, "limit": limit},
+            timeout=12,
+        )
         r.raise_for_status()
         raw = r.json()
     else:
-        raw = _spot_get(session, "/api/v3/klines", params={"symbol": symbol, "interval": interval, "limit": limit}, timeout=12)
+        raw = _spot_get(
+            session,
+            "/api/v3/klines",
+            params={"symbol": symbol, "interval": interval, "limit": limit},
+            timeout=12,
+        )
     if not raw or not isinstance(raw, list):
         return pd.DataFrame()
-    cols = ["open_time", "open", "high", "low", "close", "volume", "close_time", "quote_vol", "trades", "taker_base", "taker_quote", "ignore"]
+    cols = [
+        "open_time", "open", "high", "low", "close", "volume",
+        "close_time", "quote_vol", "trades", "taker_base", "taker_quote", "ignore",
+    ]
     df = pd.DataFrame(raw, columns=cols)
     for col in ["open", "high", "low", "close", "volume"]:
         df[col] = pd.to_numeric(df[col], errors="coerce")
@@ -269,7 +297,11 @@ def _div_loop() -> None:
         try:
             syms = get_spot_usdt_symbols(setup)
             with _state_lock:
-                _div_status.update({"total_pairs": len(syms), "scanned_pairs": 0, "last_scan_pkt": f"Scanning {len(syms)} Spot USDT pairs..."})
+                _div_status.update({
+                    "total_pairs": len(syms),
+                    "scanned_pairs": 0,
+                    "last_scan_pkt": f"Scanning {len(syms)} Spot USDT pairs...",
+                })
             done = 0
             with ThreadPoolExecutor(max_workers=SCAN_WORKERS) as ex:
                 futs = {ex.submit(_scan_div_sym, sym): sym for sym in syms}
@@ -287,7 +319,10 @@ def _div_loop() -> None:
                             _div_status["scanned_pairs"] = done
             if not _stop_div.is_set():
                 with _state_lock:
-                    _div_status.update({"scanned_pairs": len(syms), "last_scan_pkt": f"Cycle done ({now_pkt_str()})"})
+                    _div_status.update({
+                        "scanned_pairs": len(syms),
+                        "last_scan_pkt": f"Cycle done ({now_pkt_str()})",
+                    })
         except Exception as exc:
             with _state_lock:
                 _div_status["last_scan_pkt"] = f"Error: {exc}"
@@ -336,8 +371,9 @@ def _scan_trend_sym(item: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         if not (curr_close > ema20_1h > ema50_1h):
             return None
 
-        rsi_1h_now = float(calculate_rsi(c1h, 14).iloc[-1])
-        rsi_1h_prev = float(calculate_rsi(c1h, 14).iloc[-2])
+        rsi_1h_s = calculate_rsi(c1h, 14)
+        rsi_1h_now = float(rsi_1h_s.iloc[-1])
+        rsi_1h_prev = float(rsi_1h_s.iloc[-2])
         rsi_30m_now = float(calculate_rsi(df_30m["close"], 14).iloc[-1])
         if not all(math.isfinite(x) for x in (rsi_1h_now, rsi_1h_prev, rsi_30m_now)):
             return None
@@ -373,13 +409,25 @@ def _gainers_loop() -> None:
         try:
             allowed = set(get_spot_usdt_symbols(setup))
             tickers = _spot_get(setup, "/api/v3/ticker/24hr", timeout=20) or []
-            pct_map = {t.get("symbol"): float(t.get("priceChangePercent", 0.0)) for t in tickers if t.get("symbol") in allowed}
-            coins = sorted([{"symbol": s, "pct_change": pct_map.get(s, 0.0)} for s in allowed], key=lambda x: x["pct_change"], reverse=True)
+            pct_map = {
+                t.get("symbol"): float(t.get("priceChangePercent", 0.0))
+                for t in tickers
+                if t.get("symbol") in allowed
+            }
+            coins = sorted(
+                [{"symbol": s, "pct_change": pct_map.get(s, 0.0)} for s in allowed],
+                key=lambda x: x["pct_change"],
+                reverse=True,
+            )
             if MAX_SYMBOLS > 0:
                 coins = coins[:MAX_SYMBOLS]
 
             with _state_lock:
-                _gain_status.update({"total_pairs": len(coins), "scanned_pairs": 0, "last_scan_pkt": f"Scanning {len(coins)} Spot USDT coins..."})
+                _gain_status.update({
+                    "total_pairs": len(coins),
+                    "scanned_pairs": 0,
+                    "last_scan_pkt": f"Scanning {len(coins)} Spot USDT coins...",
+                })
             done = 0
             with ThreadPoolExecutor(max_workers=SCAN_WORKERS) as ex:
                 futs = {ex.submit(_scan_trend_sym, c): c["symbol"] for c in coins}
@@ -397,7 +445,10 @@ def _gainers_loop() -> None:
                             _gain_status["scanned_pairs"] = done
             if not _stop_gain.is_set():
                 with _state_lock:
-                    _gain_status.update({"scanned_pairs": len(coins), "last_scan_pkt": f"Cycle done ({now_pkt_str()})"})
+                    _gain_status.update({
+                        "scanned_pairs": len(coins),
+                        "last_scan_pkt": f"Cycle done ({now_pkt_str()})",
+                    })
         except Exception as exc:
             with _state_lock:
                 _gain_status["last_scan_pkt"] = f"Error: {exc}"
@@ -469,14 +520,26 @@ def api_gain_clear() -> Response:
 @app.get("/health")
 def health() -> Response:
     with _state_lock:
-        return safe_json({"ok": True, "divergence": dict(_div_status), "gainers": dict(_gain_status)})
+        return safe_json({
+            "ok": True,
+            "divergence": dict(_div_status),
+            "gainers": dict(_gain_status),
+        })
 
 
 @app.get("/api/signals")
 def api_signals() -> Response:
     with _state_lock:
-        div_list = sorted(_div_signals_map.values(), key=lambda x: float(x.get("created_ts") or 0.0), reverse=True)
-        gain_list = sorted(_gain_signals_map.values(), key=lambda x: float(x.get("created_ts") or 0.0), reverse=True)
+        div_list = sorted(
+            _div_signals_map.values(),
+            key=lambda x: float(x.get("created_ts") or 0.0),
+            reverse=True,
+        )
+        gain_list = sorted(
+            _gain_signals_map.values(),
+            key=lambda x: float(x.get("created_ts") or 0.0),
+            reverse=True,
+        )
         return safe_json({
             "divergence": {"status": dict(_div_status), "signals": div_list},
             "gainers": {"status": dict(_gain_status), "signals": gain_list},
