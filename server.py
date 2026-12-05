@@ -16,7 +16,6 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, Response
 
-# ==================== CONFIGURATION ====================
 MARKET_TYPE = os.getenv("MARKET_TYPE", "SPOT").upper()
 BASE_URL = (
     "https://fapi.binance.com"
@@ -85,7 +84,12 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Freedom With Ahmii Scanner", lifespan=lifespan)
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 def _clean_num(val: Any) -> Any:
