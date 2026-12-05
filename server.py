@@ -77,18 +77,15 @@ _too_new_symbols: Set[str] = set()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    yield
-    _stop_div.set()
-    _stop_gain.set()
+    try:
+        yield
+    finally:
+        _stop_div.set()
+        _stop_gain.set()
 
 
 app = FastAPI(title="Freedom With Ahmii Scanner", lifespan=lifespan)
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 
 def _clean_num(val: Any) -> Any:
