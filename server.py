@@ -20,11 +20,11 @@ BASE_URL = (
     if MARKET_TYPE == "FUTURES"
     else "https://data-api.binance.vision"
 )
-SCAN_INTERVAL_SEC = int(os.getenv("SCAN_INTERVAL_SEC", "10"))
-MAX_SYMBOLS = int(os.getenv("MAX_SYMBOLS", "120"))
-MIN_QUOTE_VOLUME = float(os.getenv("MIN_QUOTE_VOLUME", "0"))
-SCAN_WORKERS = int(os.getenv("SCAN_WORKERS", "2"))
-SYMBOL_CACHE_TTL_SEC = int(os.getenv("SYMBOL_CACHE_TTL_SEC", "900"))
+SCAN_INTERVAL_SEC = int(os.getenv("SCAN_INTERVAL_SEC", "8"))
+MAX_SYMBOLS = int(os.getenv("MAX_SYMBOLS", "0"))  # 0 = All Spot USDT pairs
+BATCH_SIZE = int(os.getenv("BATCH_SIZE", "25"))
+SCAN_WORKERS = int(os.getenv("SCAN_WORKERS", "3"))
+SYMBOL_CACHE_TTL_SEC = int(os.getenv("SYMBOL_CACHE_TTL_SEC", "180"))  # Refresh for new listings
 ALLOW_STOCK_BUSDT = os.getenv("ALLOW_STOCK_BUSDT", "false").lower() == "true"
 PKT_TZ = timezone(timedelta(hours=5))
 
@@ -136,7 +136,7 @@ def fetch_klines(
     return df.dropna(subset=["open", "high", "low", "close"])
 
 
-def get_symbols(session: requests.Session, base_url: str) -> List[str]:
+def get_all_spot_usdt_symbols(session: requests.Session, base_url: str) -> List[str]:
     global _cached_symbols, _cached_symbols_ts
     now_ts = time.time()
 
@@ -145,7 +145,7 @@ def get_symbols(session: requests.Session, base_url: str) -> List[str]:
             return list(_cached_symbols)
 
     if "fapi." not in base_url:
-        ex_resp = session.get(f"{base_url}/api/v3/exchangeInfo", timeout=15)
+        ex_resp = session.get(f"{base_url}/api/v3/exchangeInfo", timeout=20)
         ex_resp.raise_for_status()
         ex_data = ex_resp.json()
         symbols: List[str] = []
@@ -155,9 +155,12 @@ def get_symbols(session: requests.Session, base_url: str) -> List[str]:
             status = item.get("status", "")
             if status == "TRADING" and quote == "USDT" and is_allowed_spot_usdt_symbol(sym):
                 symbols.append(sym)
+
+        # Keep reverse-sorted / recent first or standard sorted so newly added/alpha pairs get picked up regularly
         symbols = sorted(set(symbols))
         if MAX_SYMBOLS > 0:
             symbols = symbols[:MAX_SYMBOLS]
+
         with _symbol_cache_lock:
             if symbols:
                 _cached_symbols = list(symbols)
@@ -176,11 +179,11 @@ def get_symbols(session: requests.Session, base_url: str) -> List[str]:
             q_vol = float(t.get("quoteVolume", 0.0))
         except (ValueError, TypeError):
             q_vol = 0.0
-        if q_vol >= MIN_QUOTE_VOLUME:
-            valid.append((sym, q_vol))
+        valid.append((sym, q_vol))
     valid.sort(key=lambda x: x[1], reverse=True)
     names = [s[0] for s in valid]
     final_names = names[:MAX_SYMBOLS] if MAX_SYMBOLS > 0 else names
+
     with _symbol_cache_lock:
         if final_names:
             _cached_symbols = list(final_names)
@@ -199,12 +202,13 @@ def scan_v1_symbol(symbol: str, base_url: str) -> Optional[Dict[str, Any]]:
         return None
     try:
         with requests.Session() as session:
-            session.headers.update({"User-Agent": "FreedomWithAhmiiV1/2.0"})
+            session.headers.update({"User-Agent": "FreedomWithAhmiiV1/3.0"})
             df_1d = fetch_klines(session, symbol, "1d", base_url, limit=15)
             df_1h = fetch_klines(session, symbol, "1h", base_url, limit=30)
             df_30m = fetch_klines(session, symbol, "30m", base_url, limit=30)
 
-        if len(df_1d) < 5 or len(df_1h) < 16 or len(df_30m) < 16:
+        # Allow newer coins if they have enough candles for indicators, else skip safely
+        if len(df_1d) < 2 or len(df_1h) < 15 or len(df_30m) < 15:
             return None
 
         # 1. 1D اور 1H ٹرینڈ UP
@@ -247,37 +251,42 @@ def scan_v1_symbol(symbol: str, base_url: str) -> Optional[Dict[str, Any]]:
 
 def v1_loop() -> None:
     try:
-        with requests.Session() as session:
-            session.headers.update({"User-Agent": "FreedomWithAhmiiV1/2.0"})
-            symbols = get_symbols(session, BASE_URL)
-
-        with _state_lock:
-            _v1_status["total_pairs"] = len(symbols)
-            _v1_status["scanned_pairs"] = 0
-            _v1_status["last_scan_pkt"] = f"Scanning {len(symbols)} pairs..."
-
         while not _stop_v1.is_set():
+            with requests.Session() as session:
+                session.headers.update({"User-Agent": "FreedomWithAhmiiV1/3.0"})
+                symbols = get_all_spot_usdt_symbols(session, BASE_URL)
+
+            total = len(symbols)
+            with _state_lock:
+                _v1_status["total_pairs"] = total
+                _v1_status["scanned_pairs"] = 0
+                _v1_status["last_scan_pkt"] = f"Scanning all {total} Spot USDT pairs..."
+
             completed = 0
-            with ThreadPoolExecutor(max_workers=SCAN_WORKERS) as executor:
-                futures = {executor.submit(scan_v1_symbol, sym, BASE_URL): sym for sym in symbols}
-                for fut in as_completed(futures):
-                    if _stop_v1.is_set():
-                        break
-                    res = fut.result()
-                    completed += 1
-                    with _state_lock:
-                        if res:
-                            _v1_signals_map[res["symbol"]] = res
-                            _v1_status["total_signals"] = len(_v1_signals_map)
-                        if completed % 10 == 0 or completed == len(symbols):
-                            _v1_status["scanned_pairs"] = completed
-                    time.sleep(0.05)
+            for start_idx in range(0, total, BATCH_SIZE):
+                if _stop_v1.is_set():
+                    break
+                batch = symbols[start_idx:start_idx + BATCH_SIZE]
+                with ThreadPoolExecutor(max_workers=SCAN_WORKERS) as executor:
+                    futures = {executor.submit(scan_v1_symbol, sym, BASE_URL): sym for sym in batch}
+                    for fut in as_completed(futures):
+                        if _stop_v1.is_set():
+                            break
+                        res = fut.result()
+                        completed += 1
+                        with _state_lock:
+                            if res:
+                                _v1_signals_map[res["symbol"]] = res
+                                _v1_status["total_signals"] = len(_v1_signals_map)
+                            if completed % 15 == 0 or completed == total:
+                                _v1_status["scanned_pairs"] = completed
+                time.sleep(0.1)
 
             if not _stop_v1.is_set():
                 now_pkt = format_pkt_time(datetime.now(timezone.utc))
                 with _state_lock:
-                    _v1_status["scanned_pairs"] = len(symbols)
-                    _v1_status["last_scan_pkt"] = f"Done ({now_pkt}) — next in {SCAN_INTERVAL_SEC}s"
+                    _v1_status["scanned_pairs"] = total
+                    _v1_status["last_scan_pkt"] = f"All {total} pairs done ({now_pkt}) — next in {SCAN_INTERVAL_SEC}s"
 
             if SCAN_INTERVAL_SEC > 0 and not _stop_v1.is_set():
                 _stop_v1.wait(SCAN_INTERVAL_SEC)
@@ -374,7 +383,7 @@ def dashboard() -> str:
   <div class="wrap">
     <div class="box">
       <div class="box-header">
-        <h2>V1 Method (1H &amp; 1D Trend Up • 1H Smoothed HA Green • 1H RSI 51–56 • 30m Pre-check)</h2>
+        <h2>V1 Method — All Spot USDT + New Listings (1H &amp; 1D Trend Up • 1H Smoothed HA Green • 1H RSI 51–56 • 30m Pre-check)</h2>
         <div class="controls">
           <button id="btnStart" class="btn-start" onclick="control('start')">Start V1</button>
           <button id="btnStop" class="btn-stop" onclick="control('stop')" disabled>Stop V1</button>
