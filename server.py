@@ -20,10 +20,10 @@ BASE_URL = (
     if MARKET_TYPE == "FUTURES"
     else "https://data-api.binance.vision"
 )
-SCAN_INTERVAL_SEC = int(os.getenv("SCAN_INTERVAL_SEC", "5"))
-MAX_SYMBOLS = int(os.getenv("MAX_SYMBOLS", "0"))
+SCAN_INTERVAL_SEC = int(os.getenv("SCAN_INTERVAL_SEC", "10"))
+MAX_SYMBOLS = int(os.getenv("MAX_SYMBOLS", "120"))
 MIN_QUOTE_VOLUME = float(os.getenv("MIN_QUOTE_VOLUME", "0"))
-SCAN_WORKERS = int(os.getenv("SCAN_WORKERS", "4"))
+SCAN_WORKERS = int(os.getenv("SCAN_WORKERS", "2"))
 SYMBOL_CACHE_TTL_SEC = int(os.getenv("SYMBOL_CACHE_TTL_SEC", "900"))
 ALLOW_STOCK_BUSDT = os.getenv("ALLOW_STOCK_BUSDT", "false").lower() == "true"
 PKT_TZ = timezone(timedelta(hours=5))
@@ -46,7 +46,6 @@ _symbol_cache_lock = threading.Lock()
 _cached_symbols: List[str] = []
 _cached_symbols_ts: float = 0.0
 
-# V1 Scanner State
 _stop_v1 = threading.Event()
 _thread_v1: Optional[threading.Thread] = None
 _v1_signals_map: Dict[str, Dict[str, Any]] = {}
@@ -113,14 +112,14 @@ def fetch_klines(
     symbol: str,
     interval: str,
     base_url: str,
-    limit: int = 250,
+    limit: int = 30,
 ) -> pd.DataFrame:
     endpoint = "/fapi/v1/klines" if "fapi." in base_url else "/api/v3/klines"
     url = f"{base_url}{endpoint}"
     resp = session.get(
         url,
         params={"symbol": symbol, "interval": interval, "limit": limit},
-        timeout=12,
+        timeout=8,
     )
     resp.raise_for_status()
     raw = resp.json()
@@ -134,10 +133,10 @@ def fetch_klines(
     df = pd.DataFrame(raw, columns=cols)
     for col in ["open", "high", "low", "close", "volume"]:
         df[col] = pd.to_numeric(df[col], errors="coerce")
-    return df
+    return df.dropna(subset=["open", "high", "low", "close"])
 
 
-def get_all_spot_usdt_symbols(session: requests.Session, base_url: str) -> List[str]:
+def get_symbols(session: requests.Session, base_url: str) -> List[str]:
     global _cached_symbols, _cached_symbols_ts
     now_ts = time.time()
 
@@ -146,7 +145,7 @@ def get_all_spot_usdt_symbols(session: requests.Session, base_url: str) -> List[
             return list(_cached_symbols)
 
     if "fapi." not in base_url:
-        ex_resp = session.get(f"{base_url}/api/v3/exchangeInfo", timeout=20)
+        ex_resp = session.get(f"{base_url}/api/v3/exchangeInfo", timeout=15)
         ex_resp.raise_for_status()
         ex_data = ex_resp.json()
         symbols: List[str] = []
@@ -154,24 +153,18 @@ def get_all_spot_usdt_symbols(session: requests.Session, base_url: str) -> List[
             sym = item.get("symbol", "")
             quote = item.get("quoteAsset", "")
             status = item.get("status", "")
-            if status != "TRADING":
-                continue
-            if quote != "USDT" or not is_allowed_spot_usdt_symbol(sym):
-                continue
-            symbols.append(sym)
-
+            if status == "TRADING" and quote == "USDT" and is_allowed_spot_usdt_symbol(sym):
+                symbols.append(sym)
         symbols = sorted(set(symbols))
         if MAX_SYMBOLS > 0:
             symbols = symbols[:MAX_SYMBOLS]
-
         with _symbol_cache_lock:
             if symbols:
                 _cached_symbols = list(symbols)
                 _cached_symbols_ts = now_ts
         return symbols
 
-    endpoint = "/fapi/v1/ticker/24hr"
-    resp = session.get(f"{base_url}{endpoint}", timeout=15)
+    resp = session.get(f"{base_url}/fapi/v1/ticker/24hr", timeout=15)
     resp.raise_for_status()
     tickers = resp.json()
     valid = []
@@ -188,7 +181,6 @@ def get_all_spot_usdt_symbols(session: requests.Session, base_url: str) -> List[
     valid.sort(key=lambda x: x[1], reverse=True)
     names = [s[0] for s in valid]
     final_names = names[:MAX_SYMBOLS] if MAX_SYMBOLS > 0 else names
-
     with _symbol_cache_lock:
         if final_names:
             _cached_symbols = list(final_names)
@@ -199,45 +191,45 @@ def get_all_spot_usdt_symbols(session: requests.Session, base_url: str) -> List[
 def is_trend_up(df: pd.DataFrame) -> bool:
     if len(df) < 5:
         return False
-    return df["close"].iloc[-1] > df["close"].iloc[-5]
+    return bool(df["close"].iloc[-1] > df["close"].iloc[-5])
 
 
 def scan_v1_symbol(symbol: str, base_url: str) -> Optional[Dict[str, Any]]:
     if _stop_v1.is_set():
         return None
-    session = requests.Session()
-    session.headers.update({"User-Agent": "FreedomWithAhmiiV1/1.0"})
     try:
-        df_1d = fetch_klines(session, symbol, "1d", base_url, limit=20)
-        df_1h = fetch_klines(session, symbol, "1h", base_url, limit=40)
-        df_30m = fetch_klines(session, symbol, "30m", base_url, limit=40)
+        with requests.Session() as session:
+            session.headers.update({"User-Agent": "FreedomWithAhmiiV1/2.0"})
+            df_1d = fetch_klines(session, symbol, "1d", base_url, limit=15)
+            df_1h = fetch_klines(session, symbol, "1h", base_url, limit=30)
+            df_30m = fetch_klines(session, symbol, "30m", base_url, limit=30)
 
-        if df_1d.empty or df_1h.empty or df_30m.empty:
+        if len(df_1d) < 5 or len(df_1h) < 16 or len(df_30m) < 16:
             return None
 
-        # 1. 1D اور 1H ٹرینڈ UP ہونا چاہیے
+        # 1. 1D اور 1H ٹرینڈ UP
         if not is_trend_up(df_1d) or not is_trend_up(df_1h):
             return None
 
-        # 2. 1H پر Smoothed Heikin Ashi گرین ہو
+        # 2. 1H پر Smoothed Heikin Ashi گرین
         sha_1h = calculate_smoothed_heikin_ashi(df_1h, smooth_len=10)
         last_sha_1h = sha_1h.iloc[-1]
-        if last_sha_1h["close"] <= last_sha_1h["open"]:
+        if not (last_sha_1h["close"] > last_sha_1h["open"]):
             return None
 
-        # 3. 1H پر RSI 51 سے 56 کے درمیان ہو
-        rsi_1h = calculate_rsi(df_1h["close"], 14).iloc[-1]
+        # 3. 1H پر RSI 51 سے 56 کے درمیان
+        rsi_1h = float(calculate_rsi(df_1h["close"], 14).iloc[-1])
         if not (51.0 <= rsi_1h <= 56.0):
             return None
 
-        # 4. 30m Pre-check: 30m RSI > 1H RSI اور 30m Heikin Ashi گرین ہو
-        rsi_30m = calculate_rsi(df_30m["close"], 14).iloc[-1]
-        if rsi_30m <= rsi_1h:
+        # 4. 30m Pre-check: RSI > 1H RSI اور Heikin Ashi گرین
+        rsi_30m = float(calculate_rsi(df_30m["close"], 14).iloc[-1])
+        if not (rsi_30m > rsi_1h):
             return None
 
         ha_30m = calculate_heikin_ashi(df_30m)
         last_ha_30m = ha_30m.iloc[-1]
-        if last_ha_30m["close"] <= last_ha_30m["open"]:
+        if not (last_ha_30m["close"] > last_ha_30m["open"]):
             return None
 
         now_dt = datetime.now(timezone.utc)
@@ -251,21 +243,20 @@ def scan_v1_symbol(symbol: str, base_url: str) -> Optional[Dict[str, Any]]:
         }
     except Exception:
         return None
-    finally:
-        session.close()
 
 
 def v1_loop() -> None:
-    session = requests.Session()
-    session.headers.update({"User-Agent": "FreedomWithAhmiiV1/1.0"})
-    while not _stop_v1.is_set():
-        try:
-            symbols = get_all_spot_usdt_symbols(session, BASE_URL)
-            with _state_lock:
-                _v1_status["total_pairs"] = len(symbols)
-                _v1_status["scanned_pairs"] = 0
-                _v1_status["last_scan_pkt"] = f"Scanning {len(symbols)} pairs..."
+    try:
+        with requests.Session() as session:
+            session.headers.update({"User-Agent": "FreedomWithAhmiiV1/2.0"})
+            symbols = get_symbols(session, BASE_URL)
 
+        with _state_lock:
+            _v1_status["total_pairs"] = len(symbols)
+            _v1_status["scanned_pairs"] = 0
+            _v1_status["last_scan_pkt"] = f"Scanning {len(symbols)} pairs..."
+
+        while not _stop_v1.is_set():
             completed = 0
             with ThreadPoolExecutor(max_workers=SCAN_WORKERS) as executor:
                 futures = {executor.submit(scan_v1_symbol, sym, BASE_URL): sym for sym in symbols}
@@ -273,35 +264,33 @@ def v1_loop() -> None:
                     if _stop_v1.is_set():
                         break
                     res = fut.result()
-                    if res:
-                        with _state_lock:
+                    completed += 1
+                    with _state_lock:
+                        if res:
                             _v1_signals_map[res["symbol"]] = res
                             _v1_status["total_signals"] = len(_v1_signals_map)
-                    completed += 1
-                    if completed % 10 == 0 or completed == len(symbols):
-                        with _state_lock:
+                        if completed % 10 == 0 or completed == len(symbols):
                             _v1_status["scanned_pairs"] = completed
                     time.sleep(0.05)
 
             if not _stop_v1.is_set():
                 now_pkt = format_pkt_time(datetime.now(timezone.utc))
                 with _state_lock:
-                    _v1_status["last_scan_pkt"] = f"Cycle done ({now_pkt}) — waiting {SCAN_INTERVAL_SEC}s..."
                     _v1_status["scanned_pairs"] = len(symbols)
+                    _v1_status["last_scan_pkt"] = f"Done ({now_pkt}) — next in {SCAN_INTERVAL_SEC}s"
 
-        except Exception as exc:
-            with _state_lock:
-                _v1_status["last_scan_pkt"] = f"Error: {exc}"
+            if SCAN_INTERVAL_SEC > 0 and not _stop_v1.is_set():
+                _stop_v1.wait(SCAN_INTERVAL_SEC)
+    except Exception as exc:
+        with _state_lock:
+            _v1_status["last_scan_pkt"] = f"Error: {exc}"
+    finally:
+        with _state_lock:
+            _v1_status["is_running"] = False
+            if not _v1_status["last_scan_pkt"].startswith("Error:"):
+                _v1_status["last_scan_pkt"] = "Stopped"
 
-        if SCAN_INTERVAL_SEC > 0 and not _stop_v1.is_set():
-            _stop_v1.wait(SCAN_INTERVAL_SEC)
-    session.close()
-    with _state_lock:
-        _v1_status["is_running"] = False
-        _v1_status["last_scan_pkt"] = "Stopped"
 
-
-# ==================== FASTAPI ENDPOINTS ====================
 @app.on_event("shutdown")
 def on_shutdown() -> None:
     _stop_v1.set()
@@ -346,6 +335,11 @@ def get_v1_signals() -> JSONResponse:
             "status": dict(_v1_status),
             "signals": list(_v1_signals_map.values()),
         })
+
+
+@app.get("/health")
+def health() -> JSONResponse:
+    return JSONResponse({"ok": True})
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -445,3 +439,4 @@ def dashboard() -> str:
   </script>
 </body>
 </html>
+"""
