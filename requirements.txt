@@ -1,7 +1,6 @@
-fastapi==0.110.0
-uvicorn
+fastapi==0.109.0
+uvicorn==0.27.0
+pydantic==2.6.4
 requests
 pandas
 numpy
-opentelemetry-api==1.22.0
-opentelemetry-sdk==1.22.0
