@@ -5,7 +5,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 import pandas as pd
@@ -25,6 +25,7 @@ MAX_SYMBOLS = int(os.getenv("MAX_SYMBOLS", "0"))  # 0 = All Spot USDT pairs
 SCAN_WORKERS = int(os.getenv("SCAN_WORKERS", "6"))
 SYMBOL_CACHE_TTL_SEC = int(os.getenv("SYMBOL_CACHE_TTL_SEC", "900"))
 ALLOW_STOCK_BUSDT = os.getenv("ALLOW_STOCK_BUSDT", "false").lower() == "true"
+MIN_COIN_AGE_DAYS = 75
 HA_SMOOTH_LEN = 10
 PKT_TZ = timezone(timedelta(hours=5))
 
@@ -34,7 +35,7 @@ BLOCKED_BASES = {
 }
 LEVERAGE_SUFFIX_RE = re.compile(r"(UP|DOWN|BULL|BEAR|\d+[LS])$", re.IGNORECASE)
 
-app = FastAPI(title="Freedom With Ahmii - Spot USDT Scanner")
+app = FastAPI(title="Freedom With Ahmii - 1D & 1H Trend + Smoothed HA Scanner")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -46,6 +47,10 @@ app.add_middleware(
 _symbol_cache_lock = threading.Lock()
 _cached_symbols: List[str] = []
 _cached_symbols_ts: float = 0.0
+
+_meta_cache_lock = threading.Lock()
+_verified_old_symbols: Set[str] = set()
+_too_new_symbols: Set[str] = set()
 
 _stop_scanner = threading.Event()
 _thread_scanner: Optional[threading.Thread] = None
@@ -137,7 +142,7 @@ def fetch_klines(
     session: requests.Session,
     symbol: str,
     interval: str,
-    limit: int = 120,
+    limit: int = 250,
 ) -> pd.DataFrame:
     raw = _spot_get(
         session,
@@ -192,37 +197,84 @@ def get_all_spot_usdt_symbols(session: requests.Session) -> List[str]:
 
 
 # ==================== SCANNER LOGIC ====================
+def _check_coin_age_and_1d_trend(
+    session: requests.Session,
+    symbol: str,
+) -> Tuple[bool, bool, float]:
+    df_1d = fetch_klines(session, symbol, "1d", limit=100)
+    if df_1d is None or df_1d.empty or len(df_1d) < MIN_COIN_AGE_DAYS:
+        with _meta_cache_lock:
+            _too_new_symbols.add(symbol)
+        return False, False, 0.0
+
+    with _meta_cache_lock:
+        _verified_old_symbols.add(symbol)
+
+    close_1d = df_1d["close"]
+    ema20_1d = float(close_1d.ewm(span=20, adjust=False).mean().iloc[-1])
+    ema50_1d = float(close_1d.ewm(span=50, adjust=False).mean().iloc[-1])
+    curr_close_1d = float(close_1d.iloc[-1])
+    rsi_1d = float(calculate_rsi(close_1d, 14).iloc[-1])
+
+    if not all(math.isfinite(v) for v in (ema20_1d, ema50_1d, curr_close_1d, rsi_1d)):
+        return True, False, 0.0
+
+    # 1D Up Trend: Price > EMA20 > EMA50
+    is_1d_up = curr_close_1d > ema20_1d > ema50_1d
+    return True, is_1d_up, rsi_1d
+
+
 def scan_and_report_symbol(symbol: str) -> None:
     if _stop_scanner.is_set():
         return
 
+    with _meta_cache_lock:
+        if symbol in _too_new_symbols:
+            return
+
     try:
         with requests.Session() as session:
-            session.headers.update({"User-Agent": "FreedomWithAhmiiWeb/SPOT_SCANNER"})
+            session.headers.update({"User-Agent": "FreedomWithAhmiiWeb/1D_1H_TREND_HA"})
 
+            # 1) Coin age & 1D Up Trend
+            is_old, is_1d_up, rsi_1d = _check_coin_age_and_1d_trend(session, symbol)
+            if not is_old or not is_1d_up:
+                return
+
+            time.sleep(0.04)
+
+            # 2) Fetch 1H and 30m klines
             df_1h = fetch_klines(session, symbol, "1h", limit=120)
-            time.sleep(0.03)
+            time.sleep(0.04)
             df_30m = fetch_klines(session, symbol, "30m", limit=120)
 
-            if df_1h is None or df_1h.empty or len(df_1h) < 30:
+            if df_1h is None or df_1h.empty or len(df_1h) < 55:
                 return
-            if df_30m is None or df_30m.empty or len(df_30m) < 20:
+            if df_30m is None or df_30m.empty or len(df_30m) < 30:
                 return
 
-            rsi_1h = float(calculate_rsi(df_1h["close"], 14).iloc[-1])
+            # 3) 1H Up Trend: Price > EMA20 > EMA50
+            close_1h = df_1h["close"]
+            ema20_1h = float(close_1h.ewm(span=20, adjust=False).mean().iloc[-1])
+            ema50_1h = float(close_1h.ewm(span=50, adjust=False).mean().iloc[-1])
+            curr_close = float(close_1h.iloc[-1])
+
+            if not (curr_close > ema20_1h > ema50_1h):
+                return
+
+            # 4) RSI: 1H RSI between 53 and 56, 30m RSI > 1H RSI
+            rsi_1h = float(calculate_rsi(close_1h, 14).iloc[-1])
             rsi_30m = float(calculate_rsi(df_30m["close"], 14).iloc[-1])
-            curr_close = float(df_1h["close"].iloc[-1])
 
             if not all(math.isfinite(v) for v in (rsi_1h, rsi_30m, curr_close)):
                 return
 
-            # 1H RSI between 53 and 56, 30m RSI greater than 1H RSI
             if not (53.0 <= rsi_1h <= 56.0):
                 return
             if not (rsi_30m > rsi_1h):
                 return
 
-            # Smoothed Heikin Ashi GREEN on 1H and 30m
+            # 5) Smoothed Heikin Ashi GREEN on 1H and 30m
             if not is_smoothed_heikin_ashi_green(df_1h, HA_SMOOTH_LEN):
                 return
             if not is_smoothed_heikin_ashi_green(df_30m, HA_SMOOTH_LEN):
@@ -232,6 +284,8 @@ def scan_and_report_symbol(symbol: str) -> None:
             sig = {
                 "symbol": symbol,
                 "price": f"{curr_close:.8f}".rstrip("0").rstrip("."),
+                "trend_status": "1D & 1H UP",
+                "rsi_1d": f"{rsi_1d:.1f}",
                 "rsi_1h": f"{rsi_1h:.1f}",
                 "rsi_30m": f"{rsi_30m:.1f}",
                 "ha_status": "1H & 30m GREEN",
@@ -254,7 +308,7 @@ def scanner_loop() -> None:
     try:
         while not _stop_scanner.is_set():
             with requests.Session() as session:
-                session.headers.update({"User-Agent": "FreedomWithAhmiiWeb/SPOT_SCANNER"})
+                session.headers.update({"User-Agent": "FreedomWithAhmiiWeb/1D_1H_TREND_HA"})
                 symbols = get_all_spot_usdt_symbols(session)
 
             total = len(symbols)
@@ -302,7 +356,7 @@ def start_scan() -> JSONResponse:
         _stop_scanner.clear()
         _scanner_status["is_running"] = True
         _scanner_status["scanned_pairs"] = 0
-        _scanner_status["last_scan_pkt"] = "Starting Spot USDT scan..."
+        _scanner_status["last_scan_pkt"] = "Starting 1D & 1H Trend + Smoothed HA scan..."
         _thread_scanner = threading.Thread(target=scanner_loop, daemon=True)
         _thread_scanner.start()
     return JSONResponse({"ok": True, "message": "Scanner started"})
@@ -352,10 +406,10 @@ def dashboard() -> str:
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Freedom With Ahmii — Spot USDT Scanner</title>
+  <title>Freedom With Ahmii — 1D &amp; 1H Trend + Smoothed HA Scanner</title>
   <style>
     body { font-family: system-ui, sans-serif; background: #0b0f19; color: #e5e7eb; margin: 0; padding: 18px; min-height: 100vh; }
-    .wrap { max-width: 1250px; margin: 0 auto; }
+    .wrap { max-width: 1300px; margin: 0 auto; }
     .box { background: #111827; border: 1px solid #1f2937; border-radius: 12px; padding: 16px; margin-bottom: 24px; }
     .box-header { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 12px; flex-wrap: wrap; }
     h2 { font-size: 1.08rem; margin: 0; color: #34d399; }
@@ -384,7 +438,7 @@ def dashboard() -> str:
   <div class="wrap">
     <div class="box">
       <div class="box-header">
-        <h2>Spot USDT Scanner (1H RSI 53–56 • 30m RSI &gt; 1H RSI • Smoothed HA Green)</h2>
+        <h2>Spot USDT Scanner (1D &amp; 1H UP Trend • 1H RSI 53–56 • 30m RSI &gt; 1H RSI • Smoothed HA Green)</h2>
         <div class="controls">
           <button id="btnSound" class="btn-sound" onclick="enableSound()">Enable Sound Alert</button>
           <button id="btnStart" class="btn-start" onclick="control('start')">Start Scanner</button>
@@ -398,6 +452,8 @@ def dashboard() -> str:
           <tr>
             <th>Symbol</th>
             <th>Price ($)</th>
+            <th>Trend</th>
+            <th>1D RSI</th>
             <th>1H RSI</th>
             <th>30m RSI</th>
             <th>Smoothed HA</th>
@@ -405,7 +461,7 @@ def dashboard() -> str:
           </tr>
         </thead>
         <tbody id="rows">
-          <tr><td colspan="6" class="empty">Click "Start Scanner" to begin scanning.</td></tr>
+          <tr><td colspan="8" class="empty">Click "Start Scanner" to begin scanning.</td></tr>
         </tbody>
       </table>
     </div>
@@ -504,7 +560,7 @@ def dashboard() -> str:
 
         const tbody = document.getElementById('rows');
         if (!signals.length) {
-          tbody.innerHTML = `<tr><td colspan="6" class="empty">${running ? 'Scanning Spot USDT pairs...' : 'Stopped.'}</td></tr>`;
+          tbody.innerHTML = `<tr><td colspan="8" class="empty">${running ? 'Scanning Spot USDT pairs for 1D & 1H UP Trend + Smoothed HA Green...' : 'Stopped.'}</td></tr>`;
           return;
         }
 
@@ -512,6 +568,8 @@ def dashboard() -> str:
           <tr>
             <td><a class="sym-link" href="https://www.tradingview.com/chart/?symbol=BINANCE:${s.symbol}" target="_blank">${s.symbol} &#8599;</a></td>
             <td>$${s.price}</td>
+            <td><strong>${s.trend_status}</strong></td>
+            <td>${s.rsi_1d}</td>
             <td><strong>${s.rsi_1h}</strong></td>
             <td><strong>${s.rsi_30m}</strong></td>
             <td>${s.ha_status}</td>
