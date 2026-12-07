@@ -10,6 +10,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 import requests
+import uvicorn
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
@@ -32,7 +33,7 @@ BLOCKED_BASES = {
 }
 LEVERAGE_SUFFIX_RE = re.compile(r"(UP|DOWN|BULL|BEAR|\d+[LS])$", re.IGNORECASE)
 
-app = FastAPI(title="Freedom With Ahmii - 1H Bullish Divergence Scanner")
+app = FastAPI(title="Freedom With Ahmii - 1H Hidden Bullish Divergence")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -165,7 +166,7 @@ def get_all_spot_usdt_symbols(session: requests.Session) -> List[str]:
     return symbols
 
 
-# ==================== BULLISH DIVERGENCE LOGIC ====================
+# ==================== HIDDEN BULLISH DIVERGENCE LOGIC ====================
 def _segments_intersect(
     p1: Tuple[float, float],
     p2: Tuple[float, float],
@@ -195,9 +196,10 @@ def _is_clean_price_trendline(
         return True
 
     span = float(idx2 - idx1)
+    min_endpoint = min(y1, y2)
     for i in range(idx1 + 1, idx2):
         t = (i - idx1) / span
-        if lows[i] < y2:
+        if lows[i] < min_endpoint:
             return False
 
         line_price_i = y1 + (y2 - y1) * t
@@ -242,13 +244,13 @@ def _is_clean_rsi_trendline(
     return True
 
 
-def _find_1h_divergence(
+def _find_1h_hidden_bullish(
     df_1h: pd.DataFrame,
     df_30m: pd.DataFrame,
     min_bars: int = 3,
     max_bars: int = 200,
     rsi_min: float = 25.0,
-    rsi_max: float = 40.0,
+    rsi_max: float = 48.0,
 ) -> Optional[Dict[str, Any]]:
     if df_1h is None or df_1h.empty or len(df_1h) < 30:
         return None
@@ -293,8 +295,10 @@ def _find_1h_divergence(
         if not (left_ok and right_ok):
             continue
 
-        # Bullish Divergence: Lower Low in Price, Higher Low in RSI
-        if not (curr_low < prev_low and curr_rsi > prev_rsi):
+        # HIDDEN BULLISH DIVERGENCE:
+        # Price makes a Higher Low (curr_low > prev_low)
+        # RSI makes a Lower Low (curr_rsi < prev_rsi)
+        if not (curr_low > prev_low and curr_rsi < prev_rsi):
             continue
 
         if not _is_clean_price_trendline(opens, closes, lows, prev_idx, live_idx, prev_low, curr_low):
@@ -303,7 +307,7 @@ def _find_1h_divergence(
             continue
 
         return {
-            "type": "BULLISH_DIVERGENCE",
+            "type": "HIDDEN_BULLISH",
             "price": f"{curr_close:.8f}".rstrip("0").rstrip("."),
             "rsi_now": f"{curr_rsi:.1f}",
             "rsi_prev": f"{prev_rsi:.1f}",
@@ -321,12 +325,12 @@ def scan_and_report_symbol(symbol: str) -> None:
         return
     try:
         with requests.Session() as session:
-            session.headers.update({"User-Agent": "FreedomWithAhmiiWeb/DIVERGENCE"})
+            session.headers.update({"User-Agent": "FreedomWithAhmiiWeb/HIDDEN_BULL"})
             df_1h = fetch_klines(session, symbol, "1h", limit=250)
             time.sleep(0.04)
             df_30m = fetch_klines(session, symbol, "30m", limit=100)
 
-            sig = _find_1h_divergence(df_1h, df_30m)
+            sig = _find_1h_hidden_bullish(df_1h, df_30m)
             if not sig:
                 return
 
@@ -350,7 +354,7 @@ def div_loop() -> None:
     try:
         while not _stop_div.is_set():
             with requests.Session() as session:
-                session.headers.update({"User-Agent": "FreedomWithAhmiiWeb/DIVERGENCE"})
+                session.headers.update({"User-Agent": "FreedomWithAhmiiWeb/HIDDEN_BULL"})
                 symbols = get_all_spot_usdt_symbols(session)
 
             total = len(symbols)
@@ -398,10 +402,10 @@ def start_div() -> JSONResponse:
         _stop_div.clear()
         _div_status["is_running"] = True
         _div_status["scanned_pairs"] = 0
-        _div_status["last_scan_pkt"] = "Starting 1H Bullish Divergence scan..."
+        _div_status["last_scan_pkt"] = "Starting 1H Hidden Bullish scan..."
         _thread_div = threading.Thread(target=div_loop, daemon=True)
         _thread_div.start()
-    return JSONResponse({"ok": True, "message": "Divergence Scanner started"})
+    return JSONResponse({"ok": True, "message": "Hidden Bullish Scanner started"})
 
 
 @app.post("/api/div/stop")
@@ -410,7 +414,7 @@ def stop_div() -> JSONResponse:
         _stop_div.set()
         _div_status["is_running"] = False
         _div_status["last_scan_pkt"] = "Stopping..."
-    return JSONResponse({"ok": True, "message": "Divergence Scanner stopped"})
+    return JSONResponse({"ok": True, "message": "Hidden Bullish Scanner stopped"})
 
 
 @app.post("/api/div/clear")
@@ -448,7 +452,7 @@ def dashboard() -> str:
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Freedom With Ahmii — 1H Bullish Divergence</title>
+  <title>Freedom With Ahmii — 1H Hidden Bullish Divergence</title>
   <style>
     body { font-family: system-ui, sans-serif; background: #0b0f19; color: #e5e7eb; margin: 0; padding: 18px; min-height: 100vh; }
     .wrap { max-width: 1250px; margin: 0 auto; }
@@ -480,7 +484,7 @@ def dashboard() -> str:
   <div class="wrap">
     <div class="box">
       <div class="box-header">
-        <h2>1H Bullish Divergence (Clean Price &amp; RSI Trendlines • 1H RSI 25–40 • 30m RSI &gt; 1H RSI)</h2>
+        <h2>1H Hidden Bullish Divergence (Price Higher Low &amp; RSI Lower Low • 30m RSI &gt; 1H RSI)</h2>
         <div class="controls">
           <button id="btnSound" class="btn-sound" onclick="enableSound()">Enable Sound Alert</button>
           <button id="btnStart" class="btn-start" onclick="control('start')">Start Divergence</button>
@@ -523,7 +527,6 @@ def dashboard() -> str:
         if (audioCtx.state === 'suspended') {
           audioCtx.resume();
         }
-        // Double alert beep
         [0, 0.22].forEach(delay => {
           const osc = audioCtx.createOscillator();
           const gain = audioCtx.createGain();
@@ -551,15 +554,12 @@ def dashboard() -> str:
 
     function showAlert(signal) {
       playBeep();
-      const msg = `NEW BULLISH DIVERGENCE: ${signal.symbol} @ $${signal.price} (1H RSI: ${signal.rsi_now})`;
-      
-      // On-screen popup toast
+      const msg = `NEW HIDDEN BULLISH: ${signal.symbol} @ $${signal.price} (1H RSI: ${signal.rsi_now})`;
       const toast = document.getElementById('toast');
       toast.textContent = msg;
       toast.style.display = 'block';
       setTimeout(() => { toast.style.display = 'none'; }, 7000);
 
-      // Browser desktop notification
       if ("Notification" in window && Notification.permission === "granted") {
         new Notification("Freedom With Ahmii Alert", { body: msg });
       }
@@ -592,7 +592,6 @@ def dashboard() -> str:
         document.getElementById('statusBox').textContent =
           `Status: ${running ? 'SCANNING' : 'STOPPED'} | Pairs: ${st.scanned_pairs || 0}/${st.total_pairs || 0} | Signals: ${st.total_signals || 0} | ${st.last_scan_pkt || ''}`;
 
-        // Check for brand new signals to trigger alert
         signals.forEach(s => {
           const sigKey = `${s.symbol}_${s.detected_at}`;
           if (!knownSignals.has(sigKey)) {
@@ -606,7 +605,7 @@ def dashboard() -> str:
 
         const tbody = document.getElementById('rows');
         if (!signals.length) {
-          tbody.innerHTML = `<tr><td colspan="7" class="empty">${running ? 'Scanning Spot USDT pairs for 1H Bullish Divergence...' : 'Stopped.'}</td></tr>`;
+          tbody.innerHTML = `<tr><td colspan="7" class="empty">${running ? 'Scanning Spot USDT pairs for 1H Hidden Bullish...' : 'Stopped.'}</td></tr>`;
           return;
         }
 
@@ -631,3 +630,8 @@ def dashboard() -> str:
   </script>
 </body>
 </html>"""
+
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", 8000))
+    uvicorn.run(app, host="0.0.0.0", port=port)
