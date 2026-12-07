@@ -1,3 +1,4 @@
+from contextlib import asynccontextmanager
 import math
 import os
 import re
@@ -35,14 +36,6 @@ BLOCKED_BASES = {
 }
 LEVERAGE_SUFFIX_RE = re.compile(r"(UP|DOWN|BULL|BEAR|\d+[LS])$", re.IGNORECASE)
 
-app = FastAPI(title="Freedom With Ahmii - 1D & 1H Trend + Smoothed HA + 1H Div Scanner")
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
 # --- Shared State & Locks ---
 _symbol_cache_lock = threading.Lock()
 _cached_symbols: List[str] = []
@@ -65,7 +58,31 @@ _scanner_status: Dict[str, Any] = {
 _state_lock = threading.Lock()
 
 
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    try:
+        yield
+    finally:
+        _stop_scanner.set()
+
+
+app = FastAPI(
+    title="Freedom With Ahmii - 1D & 1H Trend + Smoothed HA + 1H Div Scanner",
+    lifespan=lifespan,
+)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
 # ==================== HELPER FUNCTIONS ====================
+def _fmt_num(val: float) -> str:
+    return f"{val:.8f}".rstrip("0").rstrip(".")
+
+
 def is_allowed_spot_usdt_symbol(symbol: str) -> bool:
     if not symbol or not symbol.endswith("USDT"):
         return False
@@ -84,12 +101,14 @@ def format_pkt_time(dt: datetime) -> str:
 
 
 def calculate_rsi(series: pd.Series, period: int = 14) -> pd.Series:
+    if series is None or series.empty or len(series) < 2:
+        return pd.Series(dtype=float)
     delta = series.diff()
     gain = delta.clip(lower=0.0)
     loss = -delta.clip(upper=0.0)
     avg_gain = gain.ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
     avg_loss = loss.ewm(alpha=1 / period, min_periods=period, adjust=False).mean()
-    rs = avg_gain / avg_loss.replace(0, np.nan)
+    rs = avg_gain / avg_loss.replace(0.0, np.nan)
     rsi = 100.0 - (100.0 / (1.0 + rs))
     return rsi.fillna(50.0)
 
@@ -110,8 +129,8 @@ def is_smoothed_heikin_ashi_green(df: pd.DataFrame, smooth_len: int = HA_SMOOTH_
     for i in range(1, n):
         ha_open[i] = (ha_open[i - 1] + ha_close[i - 1]) / 2.0
 
-    ha_open_smooth = pd.Series(ha_open).ewm(span=smooth_len, adjust=False).mean().iloc[-1]
-    ha_close_smooth = pd.Series(ha_close).ewm(span=smooth_len, adjust=False).mean().iloc[-1]
+    ha_open_smooth = float(pd.Series(ha_open).ewm(span=smooth_len, adjust=False).mean().iloc[-1])
+    ha_close_smooth = float(pd.Series(ha_close).ewm(span=smooth_len, adjust=False).mean().iloc[-1])
 
     if not (math.isfinite(ha_open_smooth) and math.isfinite(ha_close_smooth)):
         return False
@@ -132,7 +151,7 @@ def _segments_intersect(
     o2 = orient(p1, p2, q2)
     o3 = orient(q1, q2, p1)
     o4 = orient(q1, q2, p2)
-    return (o1 * o2 < 0) and (o3 * o4 < 0)
+    return (o1 * o2 < 0.0) and (o3 * o4 < 0.0)
 
 
 def _is_clean_price_trendline(
@@ -144,12 +163,13 @@ def _is_clean_price_trendline(
     y1: float,
     y2: float,
 ) -> bool:
-    if idx2 - idx1 < 2:
+    span = idx2 - idx1
+    if span < 2:
         return True
 
-    span = float(idx2 - idx1)
+    span_f = float(span)
     for i in range(idx1 + 1, idx2):
-        t = (i - idx1) / span
+        t = (i - idx1) / span_f
         if lows[i] < y2:
             return False
 
@@ -159,7 +179,7 @@ def _is_clean_price_trendline(
 
         if body_bot_i <= line_price_i <= body_top_i:
             return False
-        if _segments_intersect(
+        if i - 1 >= 0 and _segments_intersect(
             (float(i - 1), float(closes[i - 1])),
             (float(i), float(closes[i])),
             (float(idx1), y1),
@@ -176,16 +196,17 @@ def _is_clean_rsi_trendline(
     r1: float,
     r2: float,
 ) -> bool:
-    if idx2 - idx1 < 2:
+    span = idx2 - idx1
+    if span < 2:
         return True
 
-    span = float(idx2 - idx1)
+    span_f = float(span)
     for i in range(idx1 + 1, idx2):
-        t = (i - idx1) / span
+        t = (i - idx1) / span_f
         line_rsi_i = r1 + (r2 - r1) * t
-        if np.isnan(rsi_series[i]) or rsi_series[i] < (line_rsi_i - 0.3):
+        if not np.isfinite(rsi_series[i]) or rsi_series[i] < (line_rsi_i - 0.3):
             return False
-        if _segments_intersect(
+        if i - 1 >= 0 and np.isfinite(rsi_series[i - 1]) and _segments_intersect(
             (float(i - 1), float(rsi_series[i - 1])),
             (float(i), float(rsi_series[i])),
             (float(idx1), r1),
@@ -204,6 +225,8 @@ def _find_1h_bullish_divergence(
         return None
 
     rsi_1h_s = calculate_rsi(df_1h["close"], 14)
+    if rsi_1h_s.empty:
+        return None
 
     opens = df_1h["open"].to_numpy(dtype=float)
     lows = df_1h["low"].to_numpy(dtype=float)
@@ -211,28 +234,31 @@ def _find_1h_bullish_divergence(
     rsis = rsi_1h_s.to_numpy(dtype=float)
 
     live_idx = len(df_1h) - 1
+    if live_idx - min_bars < 1:
+        return None
+
     curr_low = float(lows[live_idx])
     curr_rsi = float(rsis[live_idx])
 
-    if not all(math.isfinite(v) for v in (curr_low, curr_rsi)):
+    if not (math.isfinite(curr_low) and math.isfinite(curr_rsi)):
         return None
 
     start_idx = max(1, live_idx - max_bars)
     end_idx = live_idx - min_bars
 
     for prev_idx in range(end_idx, start_idx - 1, -1):
-        if np.isnan(rsis[prev_idx]):
+        if not np.isfinite(rsis[prev_idx]):
             continue
 
         prev_low = float(lows[prev_idx])
         prev_rsi = float(rsis[prev_idx])
 
-        left_ok = prev_idx == 0 or prev_low <= lows[prev_idx - 1]
-        right_ok = prev_low <= lows[prev_idx + 1]
+        left_ok = prev_low <= lows[prev_idx - 1]
+        right_ok = (prev_idx + 1 < len(lows)) and (prev_low <= lows[prev_idx + 1])
         if not (left_ok and right_ok):
             continue
 
-        # Regular Bullish Divergence: Lower Low in price + Higher Low in RSI
+        # Bullish Divergence: Lower Low in price + Higher Low in RSI
         if not (curr_low < prev_low and curr_rsi > prev_rsi):
             continue
 
@@ -242,9 +268,9 @@ def _find_1h_bullish_divergence(
             continue
 
         return {
-            "div_label": f"REGULAR_BULLISH ({int(live_idx - prev_idx)}c)",
+            "div_label": f"BULLISH_DIV ({int(live_idx - prev_idx)}c)",
             "div_rsi_prev": f"{prev_rsi:.1f}",
-            "div_low_prev": f"{prev_low:.8f}".rstrip("0").rstrip("."),
+            "div_low_prev": _fmt_num(prev_low),
         }
 
     return None
@@ -333,7 +359,7 @@ def _check_coin_age_and_1d_trend(
     session: requests.Session,
     symbol: str,
 ) -> Tuple[bool, bool, float]:
-    df_1d = fetch_klines(session, symbol, "1d", limit=100)
+    df_1d = fetch_klines(session, symbol, "1d", limit=150)
     if df_1d is None or df_1d.empty or len(df_1d) < MIN_COIN_AGE_DAYS:
         with _meta_cache_lock:
             _too_new_symbols.add(symbol)
@@ -420,7 +446,7 @@ def scan_and_report_symbol(symbol: str) -> None:
             now_dt = datetime.now(timezone.utc)
             sig = {
                 "symbol": symbol,
-                "price": f"{curr_close:.8f}".rstrip("0").rstrip("."),
+                "price": _fmt_num(curr_close),
                 "trend_status": "1D & 1H UP",
                 "rsi_1d": f"{rsi_1d:.1f}",
                 "rsi_1h": f"{rsi_1h:.1f}",
@@ -480,11 +506,6 @@ def scanner_loop() -> None:
 
 
 # ==================== API ENDPOINTS ====================
-@app.on_event("shutdown")
-def on_shutdown() -> None:
-    _stop_scanner.set()
-
-
 @app.post("/api/scan/start")
 def start_scan() -> JSONResponse:
     global _thread_scanner
