@@ -35,7 +35,7 @@ BLOCKED_BASES = {
 }
 LEVERAGE_SUFFIX_RE = re.compile(r"(UP|DOWN|BULL|BEAR|\d+[LS])$", re.IGNORECASE)
 
-app = FastAPI(title="Freedom With Ahmii - 1D & 1H Trend + Smoothed HA Scanner")
+app = FastAPI(title="Freedom With Ahmii - 1D & 1H Trend + Smoothed HA + 1H Div Scanner")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -94,23 +94,8 @@ def calculate_rsi(series: pd.Series, period: int = 14) -> pd.Series:
     return rsi.fillna(50.0)
 
 
-def is_up_trend_ema(close_series: pd.Series, fast_len: int = 20, slow_len: int = 50) -> Tuple[bool, float, float, float]:
-    if close_series is None or len(close_series) < (slow_len + 5):
-        return False, math.nan, math.nan, math.nan
-
-    curr_close = float(close_series.iloc[-1])
-    ema_fast = float(close_series.ewm(span=fast_len, adjust=False).mean().iloc[-1])
-    ema_slow = float(close_series.ewm(span=slow_len, adjust=False).mean().iloc[-1])
-
-    if not all(math.isfinite(v) for v in (curr_close, ema_fast, ema_slow)):
-        return False, curr_close, ema_fast, ema_slow
-
-    is_up = (curr_close > ema_fast) and (ema_fast > ema_slow)
-    return is_up, curr_close, ema_fast, ema_slow
-
-
 def is_smoothed_heikin_ashi_green(df: pd.DataFrame, smooth_len: int = HA_SMOOTH_LEN) -> bool:
-    if df is None or df.empty or len(df) < (smooth_len * 3 + 10):
+    if df is None or df.empty or len(df) < (smooth_len * 2 + 5):
         return False
 
     o = df["open"].ewm(span=smooth_len, adjust=False).mean().to_numpy(dtype=float)
@@ -125,12 +110,144 @@ def is_smoothed_heikin_ashi_green(df: pd.DataFrame, smooth_len: int = HA_SMOOTH_
     for i in range(1, n):
         ha_open[i] = (ha_open[i - 1] + ha_close[i - 1]) / 2.0
 
-    ha_open_smooth = float(pd.Series(ha_open).ewm(span=smooth_len, adjust=False).mean().iloc[-1])
-    ha_close_smooth = float(pd.Series(ha_close).ewm(span=smooth_len, adjust=False).mean().iloc[-1])
+    ha_open_smooth = pd.Series(ha_open).ewm(span=smooth_len, adjust=False).mean().iloc[-1]
+    ha_close_smooth = pd.Series(ha_close).ewm(span=smooth_len, adjust=False).mean().iloc[-1]
 
     if not (math.isfinite(ha_open_smooth) and math.isfinite(ha_close_smooth)):
         return False
     return bool(ha_close_smooth >= ha_open_smooth)
+
+
+# ==================== 1H BULLISH DIVERGENCE LOGIC ====================
+def _segments_intersect(
+    p1: Tuple[float, float],
+    p2: Tuple[float, float],
+    q1: Tuple[float, float],
+    q2: Tuple[float, float],
+) -> bool:
+    def orient(a: Tuple[float, float], b: Tuple[float, float], c: Tuple[float, float]) -> float:
+        return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+
+    o1 = orient(p1, p2, q1)
+    o2 = orient(p1, p2, q2)
+    o3 = orient(q1, q2, p1)
+    o4 = orient(q1, q2, p2)
+    return (o1 * o2 < 0) and (o3 * o4 < 0)
+
+
+def _is_clean_price_trendline(
+    opens: np.ndarray,
+    closes: np.ndarray,
+    lows: np.ndarray,
+    idx1: int,
+    idx2: int,
+    y1: float,
+    y2: float,
+) -> bool:
+    if idx2 - idx1 < 2:
+        return True
+
+    span = float(idx2 - idx1)
+    for i in range(idx1 + 1, idx2):
+        t = (i - idx1) / span
+        if lows[i] < y2:
+            return False
+
+        line_price_i = y1 + (y2 - y1) * t
+        body_bot_i = min(opens[i], closes[i])
+        body_top_i = max(opens[i], closes[i])
+
+        if body_bot_i <= line_price_i <= body_top_i:
+            return False
+        if _segments_intersect(
+            (float(i - 1), float(closes[i - 1])),
+            (float(i), float(closes[i])),
+            (float(idx1), y1),
+            (float(idx2), y2),
+        ):
+            return False
+    return True
+
+
+def _is_clean_rsi_trendline(
+    rsi_series: np.ndarray,
+    idx1: int,
+    idx2: int,
+    r1: float,
+    r2: float,
+) -> bool:
+    if idx2 - idx1 < 2:
+        return True
+
+    span = float(idx2 - idx1)
+    for i in range(idx1 + 1, idx2):
+        t = (i - idx1) / span
+        line_rsi_i = r1 + (r2 - r1) * t
+        if np.isnan(rsi_series[i]) or rsi_series[i] < (line_rsi_i - 0.3):
+            return False
+        if _segments_intersect(
+            (float(i - 1), float(rsi_series[i - 1])),
+            (float(i), float(rsi_series[i])),
+            (float(idx1), r1),
+            (float(idx2), r2),
+        ):
+            return False
+    return True
+
+
+def _find_1h_bullish_divergence(
+    df_1h: pd.DataFrame,
+    min_bars: int = 3,
+    max_bars: int = 200,
+) -> Optional[Dict[str, Any]]:
+    if df_1h is None or df_1h.empty or len(df_1h) < 30:
+        return None
+
+    rsi_1h_s = calculate_rsi(df_1h["close"], 14)
+
+    opens = df_1h["open"].to_numpy(dtype=float)
+    lows = df_1h["low"].to_numpy(dtype=float)
+    closes = df_1h["close"].to_numpy(dtype=float)
+    rsis = rsi_1h_s.to_numpy(dtype=float)
+
+    live_idx = len(df_1h) - 1
+    curr_low = float(lows[live_idx])
+    curr_rsi = float(rsis[live_idx])
+
+    if not all(math.isfinite(v) for v in (curr_low, curr_rsi)):
+        return None
+
+    start_idx = max(1, live_idx - max_bars)
+    end_idx = live_idx - min_bars
+
+    for prev_idx in range(end_idx, start_idx - 1, -1):
+        if np.isnan(rsis[prev_idx]):
+            continue
+
+        prev_low = float(lows[prev_idx])
+        prev_rsi = float(rsis[prev_idx])
+
+        left_ok = prev_idx == 0 or prev_low <= lows[prev_idx - 1]
+        right_ok = prev_low <= lows[prev_idx + 1]
+        if not (left_ok and right_ok):
+            continue
+
+        # Regular Bullish Divergence: Lower Low in price + Higher Low in RSI
+        if not (curr_low < prev_low and curr_rsi > prev_rsi):
+            continue
+
+        if not _is_clean_price_trendline(opens, closes, lows, prev_idx, live_idx, prev_low, curr_low):
+            continue
+        if not _is_clean_rsi_trendline(rsis, prev_idx, live_idx, prev_rsi, curr_rsi):
+            continue
+
+        return {
+            "div_label": f"REGULAR_BULLISH ({int(live_idx - prev_idx)}c)",
+            "div_rsi_prev": f"{prev_rsi:.1f}",
+            "div_low_prev": f"{prev_low:.8f}".rstrip("0").rstrip("."),
+        }
+
+    return None
 
 
 def _spot_get(
@@ -216,7 +333,7 @@ def _check_coin_age_and_1d_trend(
     session: requests.Session,
     symbol: str,
 ) -> Tuple[bool, bool, float]:
-    df_1d = fetch_klines(session, symbol, "1d", limit=250)
+    df_1d = fetch_klines(session, symbol, "1d", limit=100)
     if df_1d is None or df_1d.empty or len(df_1d) < MIN_COIN_AGE_DAYS:
         with _meta_cache_lock:
             _too_new_symbols.add(symbol)
@@ -226,12 +343,16 @@ def _check_coin_age_and_1d_trend(
         _verified_old_symbols.add(symbol)
 
     close_1d = df_1d["close"]
-    is_1d_up, _, _, _ = is_up_trend_ema(close_1d, fast_len=20, slow_len=50)
+    ema20_1d = float(close_1d.ewm(span=20, adjust=False).mean().iloc[-1])
+    ema50_1d = float(close_1d.ewm(span=50, adjust=False).mean().iloc[-1])
+    curr_close_1d = float(close_1d.iloc[-1])
     rsi_1d = float(calculate_rsi(close_1d, 14).iloc[-1])
 
-    if not math.isfinite(rsi_1d):
+    if not all(math.isfinite(v) for v in (ema20_1d, ema50_1d, curr_close_1d, rsi_1d)):
         return True, False, 0.0
 
+    # 1D Up Trend: Price > EMA20 > EMA50
+    is_1d_up = curr_close_1d > ema20_1d > ema50_1d
     return True, is_1d_up, rsi_1d
 
 
@@ -245,29 +366,32 @@ def scan_and_report_symbol(symbol: str) -> None:
 
     try:
         with requests.Session() as session:
-            session.headers.update({"User-Agent": "FreedomWithAhmiiWeb/1D_1H_TREND_HA"})
+            session.headers.update({"User-Agent": "FreedomWithAhmiiWeb/1D_1H_TREND_HA_DIV"})
 
-            # 1) Coin age & 1D Up Trend (Close > EMA20 > EMA50)
+            # 1) Coin age & 1D Up Trend
             is_old, is_1d_up, rsi_1d = _check_coin_age_and_1d_trend(session, symbol)
             if not is_old or not is_1d_up:
                 return
 
-            time.sleep(0.05)
+            time.sleep(0.04)
 
-            # 2) Fetch 1H and 30m klines
+            # 2) Fetch 1H (250 candles for clean divergence trendlines) and 30m klines
             df_1h = fetch_klines(session, symbol, "1h", limit=250)
-            time.sleep(0.05)
-            df_30m = fetch_klines(session, symbol, "30m", limit=250)
+            time.sleep(0.04)
+            df_30m = fetch_klines(session, symbol, "30m", limit=120)
 
-            if df_1h is None or df_1h.empty or len(df_1h) < 60:
+            if df_1h is None or df_1h.empty or len(df_1h) < 55:
                 return
-            if df_30m is None or df_30m.empty or len(df_30m) < 40:
+            if df_30m is None or df_30m.empty or len(df_30m) < 30:
                 return
 
-            # 3) 1H Up Trend (Close > EMA20 > EMA50)
+            # 3) 1H Up Trend: Price > EMA20 > EMA50
             close_1h = df_1h["close"]
-            is_1h_up, curr_close, _, _ = is_up_trend_ema(close_1h, fast_len=20, slow_len=50)
-            if not is_1h_up:
+            ema20_1h = float(close_1h.ewm(span=20, adjust=False).mean().iloc[-1])
+            ema50_1h = float(close_1h.ewm(span=50, adjust=False).mean().iloc[-1])
+            curr_close = float(close_1h.iloc[-1])
+
+            if not (curr_close > ema20_1h > ema50_1h):
                 return
 
             # 4) RSI: 1H RSI between 53 and 56, 30m RSI > 1H RSI
@@ -288,15 +412,21 @@ def scan_and_report_symbol(symbol: str) -> None:
             if not is_smoothed_heikin_ashi_green(df_30m, HA_SMOOTH_LEN):
                 return
 
+            # 6) 1H Bullish Divergence check
+            div_info = _find_1h_bullish_divergence(df_1h)
+            if not div_info:
+                return
+
             now_dt = datetime.now(timezone.utc)
             sig = {
                 "symbol": symbol,
                 "price": f"{curr_close:.8f}".rstrip("0").rstrip("."),
-                "trend_status": "1D UP & 1H UP",
+                "trend_status": "1D & 1H UP",
                 "rsi_1d": f"{rsi_1d:.1f}",
                 "rsi_1h": f"{rsi_1h:.1f}",
                 "rsi_30m": f"{rsi_30m:.1f}",
                 "ha_status": "1H & 30m GREEN",
+                "div_status": div_info["div_label"],
                 "detected_at": format_pkt_time(now_dt),
                 "created_ts": float(now_dt.timestamp()),
             }
@@ -316,7 +446,7 @@ def scanner_loop() -> None:
     try:
         while not _stop_scanner.is_set():
             with requests.Session() as session:
-                session.headers.update({"User-Agent": "FreedomWithAhmiiWeb/1D_1H_TREND_HA"})
+                session.headers.update({"User-Agent": "FreedomWithAhmiiWeb/1D_1H_TREND_HA_DIV"})
                 symbols = get_all_spot_usdt_symbols(session)
 
             total = len(symbols)
@@ -364,7 +494,7 @@ def start_scan() -> JSONResponse:
         _stop_scanner.clear()
         _scanner_status["is_running"] = True
         _scanner_status["scanned_pairs"] = 0
-        _scanner_status["last_scan_pkt"] = "Starting 1D & 1H Trend + Smoothed HA scan..."
+        _scanner_status["last_scan_pkt"] = "Starting 1D & 1H Trend + Smoothed HA + 1H Div scan..."
         _thread_scanner = threading.Thread(target=scanner_loop, daemon=True)
         _thread_scanner.start()
     return JSONResponse({"ok": True, "message": "Scanner started"})
@@ -414,13 +544,13 @@ def dashboard() -> str:
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Freedom With Ahmii — 1D &amp; 1H Trend + Smoothed HA Scanner</title>
+  <title>Freedom With Ahmii — 1D &amp; 1H Trend + Smoothed HA + 1H Div Scanner</title>
   <style>
     body { font-family: system-ui, sans-serif; background: #0b0f19; color: #e5e7eb; margin: 0; padding: 18px; min-height: 100vh; }
-    .wrap { max-width: 1300px; margin: 0 auto; }
+    .wrap { max-width: 1360px; margin: 0 auto; }
     .box { background: #111827; border: 1px solid #1f2937; border-radius: 12px; padding: 16px; margin-bottom: 24px; }
     .box-header { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 12px; flex-wrap: wrap; }
-    h2 { font-size: 1.08rem; margin: 0; color: #34d399; }
+    h2 { font-size: 1.05rem; margin: 0; color: #34d399; }
     .controls { display: flex; gap: 8px; flex-wrap: wrap; }
     button { border: none; padding: 8px 14px; border-radius: 8px; font-weight: 700; cursor: pointer; font-size: 0.84rem; }
     .btn-start { background: #10b981; color: #052e16; }
@@ -430,7 +560,7 @@ def dashboard() -> str:
     button:disabled { opacity: 0.5; cursor: not-allowed; }
     .meta { font-size: 0.84rem; color: #9ca3af; background: #0b0f19; padding: 10px 12px; border-radius: 8px; border: 1px solid #1f2937; margin-bottom: 12px; }
     table { width: 100%; border-collapse: collapse; background: #0b0f19; border-radius: 8px; overflow: hidden; }
-    th, td { padding: 10px 12px; text-align: left; border-bottom: 1px solid #1f2937; font-size: 0.86rem; }
+    th, td { padding: 10px 12px; text-align: left; border-bottom: 1px solid #1f2937; font-size: 0.85rem; }
     th { background: #1f2937; color: #34d399; }
     .sym-link { color: #34d399; text-decoration: none; font-weight: 700; }
     .sym-link:hover { text-decoration: underline; }
@@ -446,7 +576,7 @@ def dashboard() -> str:
   <div class="wrap">
     <div class="box">
       <div class="box-header">
-        <h2>Spot USDT Scanner (1D &amp; 1H UP Trend • 1H RSI 53–56 • 30m RSI &gt; 1H RSI • Smoothed HA Green)</h2>
+        <h2>Spot USDT Scanner (1D &amp; 1H UP Trend • 1H RSI 53–56 • 30m RSI &gt; 1H RSI • Smoothed HA Green • 1H Bullish Div)</h2>
         <div class="controls">
           <button id="btnSound" class="btn-sound" onclick="enableSound()">Enable Sound Alert</button>
           <button id="btnStart" class="btn-start" onclick="control('start')">Start Scanner</button>
@@ -465,11 +595,12 @@ def dashboard() -> str:
             <th>1H RSI</th>
             <th>30m RSI</th>
             <th>Smoothed HA</th>
+            <th>1H Div</th>
             <th>Detected (PKT)</th>
           </tr>
         </thead>
         <tbody id="rows">
-          <tr><td colspan="8" class="empty">Click "Start Scanner" to begin scanning.</td></tr>
+          <tr><td colspan="9" class="empty">Click "Start Scanner" to begin scanning.</td></tr>
         </tbody>
       </table>
     </div>
@@ -568,7 +699,7 @@ def dashboard() -> str:
 
         const tbody = document.getElementById('rows');
         if (!signals.length) {
-          tbody.innerHTML = `<tr><td colspan="8" class="empty">${running ? 'Scanning Spot USDT pairs for 1D & 1H UP Trend + Smoothed HA Green...' : 'Stopped.'}</td></tr>`;
+          tbody.innerHTML = `<tr><td colspan="9" class="empty">${running ? 'Scanning Spot USDT pairs for 1D & 1H UP Trend + Smoothed HA Green + 1H Div...' : 'Stopped.'}</td></tr>`;
           return;
         }
 
@@ -581,6 +712,7 @@ def dashboard() -> str:
             <td><strong>${s.rsi_1h}</strong></td>
             <td><strong>${s.rsi_30m}</strong></td>
             <td>${s.ha_status}</td>
+            <td><strong>${s.div_status || 'N/A'}</strong></td>
             <td>${s.detected_at}</td>
           </tr>
         `).join('');
