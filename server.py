@@ -94,8 +94,23 @@ def calculate_rsi(series: pd.Series, period: int = 14) -> pd.Series:
     return rsi.fillna(50.0)
 
 
+def is_up_trend_ema(close_series: pd.Series, fast_len: int = 20, slow_len: int = 50) -> Tuple[bool, float, float, float]:
+    if close_series is None or len(close_series) < (slow_len + 5):
+        return False, math.nan, math.nan, math.nan
+
+    curr_close = float(close_series.iloc[-1])
+    ema_fast = float(close_series.ewm(span=fast_len, adjust=False).mean().iloc[-1])
+    ema_slow = float(close_series.ewm(span=slow_len, adjust=False).mean().iloc[-1])
+
+    if not all(math.isfinite(v) for v in (curr_close, ema_fast, ema_slow)):
+        return False, curr_close, ema_fast, ema_slow
+
+    is_up = (curr_close > ema_fast) and (ema_fast > ema_slow)
+    return is_up, curr_close, ema_fast, ema_slow
+
+
 def is_smoothed_heikin_ashi_green(df: pd.DataFrame, smooth_len: int = HA_SMOOTH_LEN) -> bool:
-    if df is None or df.empty or len(df) < (smooth_len * 2 + 5):
+    if df is None or df.empty or len(df) < (smooth_len * 3 + 10):
         return False
 
     o = df["open"].ewm(span=smooth_len, adjust=False).mean().to_numpy(dtype=float)
@@ -110,8 +125,8 @@ def is_smoothed_heikin_ashi_green(df: pd.DataFrame, smooth_len: int = HA_SMOOTH_
     for i in range(1, n):
         ha_open[i] = (ha_open[i - 1] + ha_close[i - 1]) / 2.0
 
-    ha_open_smooth = pd.Series(ha_open).ewm(span=smooth_len, adjust=False).mean().iloc[-1]
-    ha_close_smooth = pd.Series(ha_close).ewm(span=smooth_len, adjust=False).mean().iloc[-1]
+    ha_open_smooth = float(pd.Series(ha_open).ewm(span=smooth_len, adjust=False).mean().iloc[-1])
+    ha_close_smooth = float(pd.Series(ha_close).ewm(span=smooth_len, adjust=False).mean().iloc[-1])
 
     if not (math.isfinite(ha_open_smooth) and math.isfinite(ha_close_smooth)):
         return False
@@ -201,7 +216,7 @@ def _check_coin_age_and_1d_trend(
     session: requests.Session,
     symbol: str,
 ) -> Tuple[bool, bool, float]:
-    df_1d = fetch_klines(session, symbol, "1d", limit=100)
+    df_1d = fetch_klines(session, symbol, "1d", limit=250)
     if df_1d is None or df_1d.empty or len(df_1d) < MIN_COIN_AGE_DAYS:
         with _meta_cache_lock:
             _too_new_symbols.add(symbol)
@@ -211,16 +226,12 @@ def _check_coin_age_and_1d_trend(
         _verified_old_symbols.add(symbol)
 
     close_1d = df_1d["close"]
-    ema20_1d = float(close_1d.ewm(span=20, adjust=False).mean().iloc[-1])
-    ema50_1d = float(close_1d.ewm(span=50, adjust=False).mean().iloc[-1])
-    curr_close_1d = float(close_1d.iloc[-1])
+    is_1d_up, _, _, _ = is_up_trend_ema(close_1d, fast_len=20, slow_len=50)
     rsi_1d = float(calculate_rsi(close_1d, 14).iloc[-1])
 
-    if not all(math.isfinite(v) for v in (ema20_1d, ema50_1d, curr_close_1d, rsi_1d)):
+    if not math.isfinite(rsi_1d):
         return True, False, 0.0
 
-    # 1D Up Trend: Price > EMA20 > EMA50
-    is_1d_up = curr_close_1d > ema20_1d > ema50_1d
     return True, is_1d_up, rsi_1d
 
 
@@ -236,30 +247,27 @@ def scan_and_report_symbol(symbol: str) -> None:
         with requests.Session() as session:
             session.headers.update({"User-Agent": "FreedomWithAhmiiWeb/1D_1H_TREND_HA"})
 
-            # 1) Coin age & 1D Up Trend
+            # 1) Coin age & 1D Up Trend (Close > EMA20 > EMA50)
             is_old, is_1d_up, rsi_1d = _check_coin_age_and_1d_trend(session, symbol)
             if not is_old or not is_1d_up:
                 return
 
-            time.sleep(0.04)
+            time.sleep(0.05)
 
             # 2) Fetch 1H and 30m klines
-            df_1h = fetch_klines(session, symbol, "1h", limit=120)
-            time.sleep(0.04)
-            df_30m = fetch_klines(session, symbol, "30m", limit=120)
+            df_1h = fetch_klines(session, symbol, "1h", limit=250)
+            time.sleep(0.05)
+            df_30m = fetch_klines(session, symbol, "30m", limit=250)
 
-            if df_1h is None or df_1h.empty or len(df_1h) < 55:
+            if df_1h is None or df_1h.empty or len(df_1h) < 60:
                 return
-            if df_30m is None or df_30m.empty or len(df_30m) < 30:
+            if df_30m is None or df_30m.empty or len(df_30m) < 40:
                 return
 
-            # 3) 1H Up Trend: Price > EMA20 > EMA50
+            # 3) 1H Up Trend (Close > EMA20 > EMA50)
             close_1h = df_1h["close"]
-            ema20_1h = float(close_1h.ewm(span=20, adjust=False).mean().iloc[-1])
-            ema50_1h = float(close_1h.ewm(span=50, adjust=False).mean().iloc[-1])
-            curr_close = float(close_1h.iloc[-1])
-
-            if not (curr_close > ema20_1h > ema50_1h):
+            is_1h_up, curr_close, _, _ = is_up_trend_ema(close_1h, fast_len=20, slow_len=50)
+            if not is_1h_up:
                 return
 
             # 4) RSI: 1H RSI between 53 and 56, 30m RSI > 1H RSI
@@ -284,7 +292,7 @@ def scan_and_report_symbol(symbol: str) -> None:
             sig = {
                 "symbol": symbol,
                 "price": f"{curr_close:.8f}".rstrip("0").rstrip("."),
-                "trend_status": "1D & 1H UP",
+                "trend_status": "1D UP & 1H UP",
                 "rsi_1d": f"{rsi_1d:.1f}",
                 "rsi_1h": f"{rsi_1h:.1f}",
                 "rsi_30m": f"{rsi_30m:.1f}",
