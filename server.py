@@ -31,7 +31,7 @@ HA_SMOOTH_LEN = 10
 PKT_TZ = timezone(timedelta(hours=5))
 
 BLOCKED_BASES = {
-    "RLUSD", "USDC", "FDUSD", "DAI", "USDE", "TUSD", "BUSD",
+    "U", "RLUSD", "USDC", "FDUSD", "DAI", "USDE", "TUSD", "BUSD",
     "PYUSD", "USDP", "EUR", "GBP", "BRL", "AEUR", "EURI",
 }
 LEVERAGE_SUFFIX_RE = re.compile(r"(UP|DOWN|BULL|BEAR|\d+[LS])$", re.IGNORECASE)
