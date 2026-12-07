@@ -1,10 +1,11 @@
+import math
 import os
 import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -14,19 +15,15 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 
 # ==================== CONFIGURATION ====================
-MARKET_TYPE = os.getenv("MARKET_TYPE", "SPOT").upper()
-BASE_URL = (
-    "https://fapi.binance.com"
-    if MARKET_TYPE == "FUTURES"
-    else "https://data-api.binance.vision"
-)
-SCAN_INTERVAL_SEC = int(os.getenv("SCAN_INTERVAL_SEC", "15"))
+SPOT_APIS = [
+    "https://api.binance.com",
+    "https://data-api.binance.vision",
+]
+SCAN_INTERVAL_SEC = int(os.getenv("SCAN_INTERVAL_SEC", "10"))
 MAX_SYMBOLS = int(os.getenv("MAX_SYMBOLS", "0"))  # 0 = All Spot USDT pairs
-SCAN_WORKERS = int(os.getenv("SCAN_WORKERS", "4"))
-SYMBOL_CACHE_TTL_SEC = int(os.getenv("SYMBOL_CACHE_TTL_SEC", "180"))
+SCAN_WORKERS = int(os.getenv("SCAN_WORKERS", "6"))
+SYMBOL_CACHE_TTL_SEC = int(os.getenv("SYMBOL_CACHE_TTL_SEC", "900"))
 ALLOW_STOCK_BUSDT = os.getenv("ALLOW_STOCK_BUSDT", "false").lower() == "true"
-MIN_COIN_AGE_DAYS = int(os.getenv("MIN_COIN_AGE_DAYS", "75"))
-VOLUME_SURGE_MULTIPLIER = float(os.getenv("VOLUME_SURGE_MULTIPLIER", "1.4"))
 PKT_TZ = timezone(timedelta(hours=5))
 
 BLOCKED_BASES = {
@@ -35,7 +32,7 @@ BLOCKED_BASES = {
 }
 LEVERAGE_SUFFIX_RE = re.compile(r"(UP|DOWN|BULL|BEAR|\d+[LS])$", re.IGNORECASE)
 
-app = FastAPI(title="Freedom With Ahmii - V1 Sniper Scanner")
+app = FastAPI(title="Freedom With Ahmii - 1H Bullish Divergence Scanner")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -43,27 +40,25 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# --- Shared State & Locks ---
 _symbol_cache_lock = threading.Lock()
 _cached_symbols: List[str] = []
 _cached_symbols_ts: float = 0.0
 
-_stop_v1 = threading.Event()
-_thread_v1: Optional[threading.Thread] = None
-_v1_signals_map: Dict[str, Dict[str, Any]] = {}
-_v1_status: Dict[str, Any] = {
+_stop_div = threading.Event()
+_thread_div: Optional[threading.Thread] = None
+_div_signals_map: Dict[str, Dict[str, Any]] = {}
+_div_status: Dict[str, Any] = {
     "is_running": False,
-    "last_scan_pkt": "Stopped (Click 'Start V1')",
+    "last_scan_pkt": "Stopped (Click 'Start Divergence')",
     "scanned_pairs": 0,
     "total_pairs": 0,
     "total_signals": 0,
 }
 _state_lock = threading.Lock()
 
-_age_cache_lock = threading.Lock()
-_verified_old_symbols: Set[str] = set()
-_too_new_symbols: Set[str] = set()
 
-
+# ==================== HELPER FUNCTIONS ====================
 def is_allowed_spot_usdt_symbol(symbol: str) -> bool:
     if not symbol or not symbol.endswith("USDT"):
         return False
@@ -92,56 +87,53 @@ def calculate_rsi(series: pd.Series, period: int = 14) -> pd.Series:
     return rsi.fillna(50.0)
 
 
-def calculate_heikin_ashi(df: pd.DataFrame) -> pd.DataFrame:
-    ha_df = pd.DataFrame(index=df.index)
-    ha_df["close"] = (df["open"] + df["high"] + df["low"] + df["close"]) / 4.0
-    ha_df["open"] = df["open"].iloc[0]
-    for i in range(1, len(df)):
-        ha_df.iloc[i, ha_df.columns.get_loc("open")] = (
-            ha_df.iloc[i - 1]["open"] + ha_df.iloc[i - 1]["close"]
-        ) / 2.0
-    ha_df["high"] = df[["high", "open", "close"]].max(axis=1)
-    ha_df["low"] = df[["low", "open", "close"]].min(axis=1)
-    return ha_df
-
-
-def calculate_smoothed_heikin_ashi(df: pd.DataFrame, smooth_len: int = 10) -> pd.DataFrame:
-    smooth_df = pd.DataFrame(index=df.index)
-    for col in ["open", "high", "low", "close"]:
-        smooth_df[col] = df[col].ewm(span=smooth_len, adjust=False).mean()
-    return calculate_heikin_ashi(smooth_df)
+def _spot_get(
+    session: requests.Session,
+    path: str,
+    params: Optional[Dict[str, Any]] = None,
+    timeout: int = 15,
+) -> Any:
+    last_err: Optional[Exception] = None
+    for base_url in SPOT_APIS:
+        try:
+            resp = session.get(f"{base_url}{path}", params=params, timeout=timeout)
+            resp.raise_for_status()
+            return resp.json()
+        except Exception as exc:
+            last_err = exc
+            continue
+    if last_err:
+        raise last_err
+    return None
 
 
 def fetch_klines(
     session: requests.Session,
     symbol: str,
     interval: str,
-    base_url: str,
-    limit: int = 40,
+    limit: int = 250,
 ) -> pd.DataFrame:
-    endpoint = "/fapi/v1/klines" if "fapi." in base_url else "/api/v3/klines"
-    url = f"{base_url}{endpoint}"
-    resp = session.get(
-        url,
+    raw = _spot_get(
+        session,
+        "/api/v3/klines",
         params={"symbol": symbol, "interval": interval, "limit": limit},
-        timeout=6,
+        timeout=12,
     )
-    resp.raise_for_status()
-    raw = resp.json()
-    if not raw:
+    if not raw or not isinstance(raw, list):
         return pd.DataFrame()
 
     cols = [
         "open_time", "open", "high", "low", "close", "volume",
-        "close_time", "quote_vol", "trades", "taker_base", "taker_quote", "ignore",
+        "close_time", "quote_vol", "trades", "taker_base", "taker_quote", "ignore"
     ]
     df = pd.DataFrame(raw, columns=cols)
     for col in ["open", "high", "low", "close", "volume"]:
         df[col] = pd.to_numeric(df[col], errors="coerce")
-    return df.dropna(subset=["open", "high", "low", "close", "volume"])
+    df.dropna(subset=["open", "high", "low", "close"], inplace=True)
+    return df
 
 
-def get_all_spot_usdt_symbols(session: requests.Session, base_url: str) -> List[str]:
+def get_all_spot_usdt_symbols(session: requests.Session) -> List[str]:
     global _cached_symbols, _cached_symbols_ts
     now_ts = time.time()
 
@@ -149,238 +141,297 @@ def get_all_spot_usdt_symbols(session: requests.Session, base_url: str) -> List[
         if _cached_symbols and (now_ts - _cached_symbols_ts) < SYMBOL_CACHE_TTL_SEC:
             return list(_cached_symbols)
 
-    if "fapi." not in base_url:
-        ex_resp = session.get(f"{base_url}/api/v3/exchangeInfo", timeout=15)
-        ex_resp.raise_for_status()
-        ex_data = ex_resp.json()
-        symbols: List[str] = []
-        for item in ex_data.get("symbols", []):
-            sym = item.get("symbol", "")
-            quote = item.get("quoteAsset", "")
-            status = item.get("status", "")
-            if status == "TRADING" and quote == "USDT" and is_allowed_spot_usdt_symbol(sym):
-                symbols.append(sym)
-
-        symbols = sorted(set(symbols))
-        if MAX_SYMBOLS > 0:
-            symbols = symbols[:MAX_SYMBOLS]
-
-        with _symbol_cache_lock:
-            if symbols:
-                _cached_symbols = list(symbols)
-                _cached_symbols_ts = now_ts
-        return symbols
-
-    resp = session.get(f"{base_url}/fapi/v1/ticker/24hr", timeout=15)
-    resp.raise_for_status()
-    tickers = resp.json()
-    valid = []
-    for t in tickers:
-        sym = t.get("symbol", "")
-        if not is_allowed_spot_usdt_symbol(sym):
+    ex_data = _spot_get(session, "/api/v3/exchangeInfo", timeout=20)
+    symbols: List[str] = []
+    for item in (ex_data or {}).get("symbols", []):
+        sym = item.get("symbol", "")
+        quote = item.get("quoteAsset", "")
+        status = item.get("status", "")
+        is_spot_allowed = item.get("isSpotTradingAllowed", True)
+        if status != "TRADING" or not is_spot_allowed:
             continue
-        try:
-            q_vol = float(t.get("quoteVolume", 0.0))
-        except (ValueError, TypeError):
-            q_vol = 0.0
-        valid.append((sym, q_vol))
-    valid.sort(key=lambda x: x[1], reverse=True)
-    names = [s[0] for s in valid]
-    final_names = names[:MAX_SYMBOLS] if MAX_SYMBOLS > 0 else names
+        if quote != "USDT" or not is_allowed_spot_usdt_symbol(sym):
+            continue
+        symbols.append(sym)
+
+    symbols = sorted(set(symbols))
+    if MAX_SYMBOLS > 0:
+        symbols = symbols[:MAX_SYMBOLS]
 
     with _symbol_cache_lock:
-        if final_names:
-            _cached_symbols = list(final_names)
+        if symbols:
+            _cached_symbols = list(symbols)
             _cached_symbols_ts = now_ts
-    return final_names
+    return symbols
 
 
-def is_coin_old_enough(session: requests.Session, symbol: str, base_url: str) -> bool:
-    with _age_cache_lock:
-        if symbol in _verified_old_symbols:
-            return True
-        if symbol in _too_new_symbols:
+# ==================== BULLISH DIVERGENCE LOGIC ====================
+def _segments_intersect(
+    p1: Tuple[float, float],
+    p2: Tuple[float, float],
+    q1: Tuple[float, float],
+    q2: Tuple[float, float],
+) -> bool:
+    def orient(a: Tuple[float, float], b: Tuple[float, float], c: Tuple[float, float]) -> float:
+        return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+
+    o1 = orient(p1, p2, q1)
+    o2 = orient(p1, p2, q2)
+    o3 = orient(q1, q2, p1)
+    o4 = orient(q1, q2, p2)
+    return (o1 * o2 < 0) and (o3 * o4 < 0)
+
+
+def _is_clean_price_trendline(
+    opens: np.ndarray,
+    closes: np.ndarray,
+    lows: np.ndarray,
+    idx1: int,
+    idx2: int,
+    y1: float,
+    y2: float,
+) -> bool:
+    if idx2 - idx1 < 2:
+        return True
+
+    span = float(idx2 - idx1)
+    for i in range(idx1 + 1, idx2):
+        t = (i - idx1) / span
+        if lows[i] < y2:
             return False
 
-    df_1d = fetch_klines(session, symbol, "1d", base_url, limit=MIN_COIN_AGE_DAYS + 5)
-    is_old = (df_1d is not None and not df_1d.empty and len(df_1d) >= MIN_COIN_AGE_DAYS)
+        line_price_i = y1 + (y2 - y1) * t
+        body_bot_i = min(opens[i], closes[i])
+        body_top_i = max(opens[i], closes[i])
 
-    with _age_cache_lock:
-        if is_old:
-            _verified_old_symbols.add(symbol)
-        else:
-            _too_new_symbols.add(symbol)
-
-    return is_old
-
-
-def is_trend_up(df: pd.DataFrame, lookback: int = 5) -> bool:
-    if len(df) < lookback + 1:
-        return False
-    ema_fast = df["close"].ewm(span=9, adjust=False).mean().iloc[-1]
-    ema_slow = df["close"].ewm(span=21, adjust=False).mean().iloc[-1]
-    price_higher = bool(df["close"].iloc[-1] > df["close"].iloc[-lookback])
-    return bool(price_higher and (ema_fast >= ema_slow))
+        if body_bot_i <= line_price_i <= body_top_i:
+            return False
+        if _segments_intersect(
+            (float(i - 1), float(closes[i - 1])),
+            (float(i), float(closes[i])),
+            (float(idx1), y1),
+            (float(idx2), y2),
+        ):
+            return False
+    return True
 
 
-def has_volume_surge(df_1h: pd.DataFrame) -> bool:
-    if len(df_1h) < 15:
-        return False
-    vol_series = df_1h["volume"].iloc[-15:-1]
-    curr_vol = float(df_1h["volume"].iloc[-1])
-    avg_vol = float(vol_series.mean())
-    if avg_vol <= 0:
-        return False
-    return curr_vol >= (avg_vol * VOLUME_SURGE_MULTIPLIER)
+def _is_clean_rsi_trendline(
+    rsi_series: np.ndarray,
+    idx1: int,
+    idx2: int,
+    r1: float,
+    r2: float,
+) -> bool:
+    if idx2 - idx1 < 2:
+        return True
+
+    span = float(idx2 - idx1)
+    for i in range(idx1 + 1, idx2):
+        t = (i - idx1) / span
+        line_rsi_i = r1 + (r2 - r1) * t
+        if np.isnan(rsi_series[i]) or rsi_series[i] < (line_rsi_i - 0.3):
+            return False
+        if _segments_intersect(
+            (float(i - 1), float(rsi_series[i - 1])),
+            (float(i), float(rsi_series[i])),
+            (float(idx1), r1),
+            (float(idx2), r2),
+        ):
+            return False
+    return True
 
 
-def scan_and_report_symbol(symbol: str, base_url: str) -> None:
-    if _stop_v1.is_set():
+def _find_1h_divergence(
+    df_1h: pd.DataFrame,
+    df_30m: pd.DataFrame,
+    min_bars: int = 3,
+    max_bars: int = 200,
+    rsi_min: float = 25.0,
+    rsi_max: float = 40.0,
+) -> Optional[Dict[str, Any]]:
+    if df_1h is None or df_1h.empty or len(df_1h) < 30:
+        return None
+    if df_30m is None or df_30m.empty or len(df_30m) < 20:
+        return None
+
+    rsi_1h_s = calculate_rsi(df_1h["close"], 14)
+    rsi_30m_s = calculate_rsi(df_30m["close"], 14)
+
+    opens = df_1h["open"].to_numpy(dtype=float)
+    lows = df_1h["low"].to_numpy(dtype=float)
+    closes = df_1h["close"].to_numpy(dtype=float)
+    rsis = rsi_1h_s.to_numpy(dtype=float)
+
+    live_idx = len(df_1h) - 1
+    rsi_30m_now = float(rsi_30m_s.iloc[-1])
+
+    curr_low = float(lows[live_idx])
+    curr_close = float(closes[live_idx])
+    curr_rsi = float(rsis[live_idx])
+
+    if not all(math.isfinite(v) for v in (curr_low, curr_close, curr_rsi, rsi_30m_now)):
+        return None
+
+    if not (rsi_min <= curr_rsi <= rsi_max):
+        return None
+    if not (rsi_30m_now > curr_rsi):
+        return None
+
+    start_idx = max(1, live_idx - max_bars)
+    end_idx = live_idx - min_bars
+
+    for prev_idx in range(end_idx, start_idx - 1, -1):
+        if np.isnan(rsis[prev_idx]):
+            continue
+
+        prev_low = float(lows[prev_idx])
+        prev_rsi = float(rsis[prev_idx])
+
+        left_ok = prev_idx == 0 or prev_low <= lows[prev_idx - 1]
+        right_ok = prev_low <= lows[prev_idx + 1]
+        if not (left_ok and right_ok):
+            continue
+
+        # Bullish Divergence: Lower Low in Price, Higher Low in RSI
+        if not (curr_low < prev_low and curr_rsi > prev_rsi):
+            continue
+
+        if not _is_clean_price_trendline(opens, closes, lows, prev_idx, live_idx, prev_low, curr_low):
+            continue
+        if not _is_clean_rsi_trendline(rsis, prev_idx, live_idx, prev_rsi, curr_rsi):
+            continue
+
+        return {
+            "type": "BULLISH_DIVERGENCE",
+            "price": f"{curr_close:.8f}".rstrip("0").rstrip("."),
+            "rsi_now": f"{curr_rsi:.1f}",
+            "rsi_prev": f"{prev_rsi:.1f}",
+            "rsi_30m": f"{rsi_30m_now:.1f}",
+            "low_now": f"{curr_low:.8f}".rstrip("0").rstrip("."),
+            "low_prev": f"{prev_low:.8f}".rstrip("0").rstrip("."),
+            "candles": int(live_idx - prev_idx),
+        }
+
+    return None
+
+
+def scan_and_report_symbol(symbol: str) -> None:
+    if _stop_div.is_set() or not is_allowed_spot_usdt_symbol(symbol):
         return
     try:
         with requests.Session() as session:
-            session.headers.update({"User-Agent": "FreedomWithAhmiiV1/SNIPER"})
-            if not is_coin_old_enough(session, symbol, base_url):
+            session.headers.update({"User-Agent": "FreedomWithAhmiiWeb/DIVERGENCE"})
+            df_1h = fetch_klines(session, symbol, "1h", limit=250)
+            time.sleep(0.04)
+            df_30m = fetch_klines(session, symbol, "30m", limit=100)
+
+            sig = _find_1h_divergence(df_1h, df_30m)
+            if not sig:
                 return
 
-            df_1d = fetch_klines(session, symbol, "1d", base_url, limit=30)
-            df_1h = fetch_klines(session, symbol, "1h", base_url, limit=35)
-            df_30m = fetch_klines(session, symbol, "30m", base_url, limit=35)
+            now_dt = datetime.now(timezone.utc)
+            sig["symbol"] = symbol
+            sig["detected_at"] = format_pkt_time(now_dt)
+            sig["created_ts"] = float(now_dt.timestamp())
 
-        if len(df_1d) < 22 or len(df_1h) < 22 or len(df_30m) < 15:
-            return
-
-        # 1D اور 1H دونوں کا ٹرینڈ اپ ہونا ضروری ہے
-        if not is_trend_up(df_1d, lookback=5) or not is_trend_up(df_1h, lookback=5):
-            return
-
-        # 1H پر Smoothed Heikin Ashi گرین ہو
-        sha_1h = calculate_smoothed_heikin_ashi(df_1h, smooth_len=10)
-        last_sha_1h = sha_1h.iloc[-1]
-        if not (last_sha_1h["close"] > last_sha_1h["open"]):
-            return
-
-        # 1H RSI 51 سے 56 کے درمیان ہو
-        rsi_1h = float(calculate_rsi(df_1h["close"], 14).iloc[-1])
-        if not (51.0 <= rsi_1h <= 56.0):
-            return
-
-        # والیوم سرج فلٹر
-        if not has_volume_surge(df_1h):
-            return
-
-        # 30m پری چیک: RSI 1H سے اوپر اور 30m Heikin Ashi گرین
-        rsi_30m = float(calculate_rsi(df_30m["close"], 14).iloc[-1])
-        if not (rsi_30m > rsi_1h):
-            return
-
-        ha_30m = calculate_heikin_ashi(df_30m)
-        last_ha_30m = ha_30m.iloc[-1]
-        if not (last_ha_30m["close"] > last_ha_30m["open"]):
-            return
-
-        now_dt = datetime.now(timezone.utc)
-        sig = {
-            "symbol": symbol,
-            "price": f"{df_1h['close'].iloc[-1]:.8f}".rstrip("0").rstrip("."),
-            "rsi_1h": f"{rsi_1h:.2f}",
-            "rsi_30m": f"{rsi_30m:.2f}",
-            "detected_at": format_pkt_time(now_dt),
-            "created_ts": now_dt.timestamp(),
-        }
-
-        with _state_lock:
-            _v1_signals_map[symbol] = sig
-            _v1_status["total_signals"] = len(_v1_signals_map)
-
+            with _state_lock:
+                _div_signals_map[symbol] = sig
+                _div_status["total_signals"] = len(_div_signals_map)
     except Exception:
         pass
     finally:
         with _state_lock:
-            if not _stop_v1.is_set() and "scanned_pairs" in _v1_status:
-                _v1_status["scanned_pairs"] += 1
+            if not _stop_div.is_set():
+                _div_status["scanned_pairs"] += 1
 
 
-def v1_loop() -> None:
+def div_loop() -> None:
     try:
-        while not _stop_v1.is_set():
+        while not _stop_div.is_set():
             with requests.Session() as session:
-                session.headers.update({"User-Agent": "FreedomWithAhmiiV1/SNIPER"})
-                symbols = get_all_spot_usdt_symbols(session, BASE_URL)
+                session.headers.update({"User-Agent": "FreedomWithAhmiiWeb/DIVERGENCE"})
+                symbols = get_all_spot_usdt_symbols(session)
 
             total = len(symbols)
             with _state_lock:
-                _v1_status["total_pairs"] = total
-                _v1_status["scanned_pairs"] = 0
-                _v1_status["last_scan_pkt"] = f"Sniper active across {total} pairs..."
+                _div_status["total_pairs"] = total
+                _div_status["scanned_pairs"] = 0
+                _div_status["last_scan_pkt"] = f"Scanning {total} Spot USDT pairs..."
 
             with ThreadPoolExecutor(max_workers=SCAN_WORKERS) as executor:
-                futures = {executor.submit(scan_and_report_symbol, sym, BASE_URL): sym for sym in symbols}
+                futures = {executor.submit(scan_and_report_symbol, sym): sym for sym in symbols}
                 for fut in as_completed(futures):
-                    if _stop_v1.is_set():
+                    if _stop_div.is_set():
                         break
 
-            if not _stop_v1.is_set():
+            if not _stop_div.is_set():
                 now_pkt = format_pkt_time(datetime.now(timezone.utc))
                 with _state_lock:
-                    _v1_status["scanned_pairs"] = total
-                    _v1_status["last_scan_pkt"] = f"Cycle done ({now_pkt}) — resting {SCAN_INTERVAL_SEC}s"
+                    _div_status["scanned_pairs"] = total
+                    _div_status["last_scan_pkt"] = f"Cycle done ({now_pkt}) — waiting {SCAN_INTERVAL_SEC}s"
 
-            if SCAN_INTERVAL_SEC > 0 and not _stop_v1.is_set():
-                _stop_v1.wait(SCAN_INTERVAL_SEC)
+            if SCAN_INTERVAL_SEC > 0 and not _stop_div.is_set():
+                _stop_div.wait(SCAN_INTERVAL_SEC)
     except Exception as exc:
         with _state_lock:
-            _v1_status["last_scan_pkt"] = f"Error: {exc}"
+            _div_status["last_scan_pkt"] = f"Error: {exc}"
     finally:
         with _state_lock:
-            _v1_status["is_running"] = False
-            if not _v1_status["last_scan_pkt"].startswith("Error:"):
-                _v1_status["last_scan_pkt"] = "Stopped"
+            _div_status["is_running"] = False
+            if not _div_status["last_scan_pkt"].startswith("Error:"):
+                _div_status["last_scan_pkt"] = "Stopped"
 
 
+# ==================== API ENDPOINTS ====================
 @app.on_event("shutdown")
 def on_shutdown() -> None:
-    _stop_v1.set()
+    _stop_div.set()
 
 
-@app.post("/api/v1/start")
-def start_v1() -> JSONResponse:
-    global _thread_v1
+@app.post("/api/div/start")
+def start_div() -> JSONResponse:
+    global _thread_div
     with _state_lock:
-        if _thread_v1 is not None and _thread_v1.is_alive():
+        if _thread_div is not None and _thread_div.is_alive():
             return JSONResponse({"ok": True, "message": "Scanner already running"})
-        _stop_v1.clear()
-        _v1_status["is_running"] = True
-        _v1_status["scanned_pairs"] = 0
-        _v1_status["last_scan_pkt"] = "Starting Sniper scan..."
-        _thread_v1 = threading.Thread(target=v1_loop, daemon=True)
-        _thread_v1.start()
-    return JSONResponse({"ok": True, "message": "Sniper Scanner started"})
+        _stop_div.clear()
+        _div_status["is_running"] = True
+        _div_status["scanned_pairs"] = 0
+        _div_status["last_scan_pkt"] = "Starting 1H Bullish Divergence scan..."
+        _thread_div = threading.Thread(target=div_loop, daemon=True)
+        _thread_div.start()
+    return JSONResponse({"ok": True, "message": "Divergence Scanner started"})
 
 
-@app.post("/api/v1/stop")
-def stop_v1() -> JSONResponse:
+@app.post("/api/div/stop")
+def stop_div() -> JSONResponse:
     with _state_lock:
-        _stop_v1.set()
-        _v1_status["is_running"] = False
-        _v1_status["last_scan_pkt"] = "Stopping..."
-    return JSONResponse({"ok": True, "message": "Sniper Scanner stopped"})
+        _stop_div.set()
+        _div_status["is_running"] = False
+        _div_status["last_scan_pkt"] = "Stopping..."
+    return JSONResponse({"ok": True, "message": "Divergence Scanner stopped"})
 
 
-@app.post("/api/v1/clear")
-def clear_v1() -> JSONResponse:
+@app.post("/api/div/clear")
+def clear_div() -> JSONResponse:
     with _state_lock:
-        _v1_signals_map.clear()
-        _v1_status["total_signals"] = 0
+        _div_signals_map.clear()
+        _div_status["total_signals"] = 0
     return JSONResponse({"ok": True, "message": "Signals cleared"})
 
 
-@app.get("/api/v1/signals")
-def get_v1_signals() -> JSONResponse:
+@app.get("/api/div/signals")
+def get_div_signals() -> JSONResponse:
     with _state_lock:
+        signals = sorted(
+            _div_signals_map.values(),
+            key=lambda x: x.get("created_ts", 0.0),
+            reverse=True,
+        )
         return JSONResponse({
-            "status": dict(_v1_status),
-            "signals": list(_v1_signals_map.values()),
+            "status": dict(_div_status),
+            "signals": signals,
         })
 
 
@@ -389,6 +440,7 @@ def health() -> JSONResponse:
     return JSONResponse({"ok": True})
 
 
+# ==================== WEB DASHBOARD WITH LIVE ALERT ====================
 @app.get("/", response_class=HTMLResponse)
 def dashboard() -> str:
     return """<!DOCTYPE html>
@@ -396,63 +448,140 @@ def dashboard() -> str:
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Freedom With Ahmii - V1 Sniper</title>
+  <title>Freedom With Ahmii — 1H Bullish Divergence</title>
   <style>
     body { font-family: system-ui, sans-serif; background: #0b0f19; color: #e5e7eb; margin: 0; padding: 18px; min-height: 100vh; }
-    .wrap { max-width: 1200px; margin: 0 auto; }
+    .wrap { max-width: 1250px; margin: 0 auto; }
     .box { background: #111827; border: 1px solid #1f2937; border-radius: 12px; padding: 16px; margin-bottom: 24px; }
     .box-header { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 12px; flex-wrap: wrap; }
-    h2 { font-size: 1.08rem; margin: 0; color: #34d399; }
-    .controls { display: flex; gap: 8px; }
+    h2 { font-size: 1.08rem; margin: 0; color: #38bdf8; }
+    .controls { display: flex; gap: 8px; flex-wrap: wrap; }
     button { border: none; padding: 8px 14px; border-radius: 8px; font-weight: 700; cursor: pointer; font-size: 0.84rem; }
     .btn-start { background: #10b981; color: #052e16; }
     .btn-stop { background: #ef4444; color: #fff; }
     .btn-clear { background: #374151; color: #f9fafb; }
+    .btn-sound { background: #f59e0b; color: #111827; }
     button:disabled { opacity: 0.5; cursor: not-allowed; }
-    .meta { font-size: 0.82rem; color: #9ca3af; background: #0b0f19; padding: 8px 12px; border-radius: 8px; border: 1px solid #1f2937; margin-bottom: 12px; }
+    .meta { font-size: 0.84rem; color: #9ca3af; background: #0b0f19; padding: 10px 12px; border-radius: 8px; border: 1px solid #1f2937; margin-bottom: 12px; }
     table { width: 100%; border-collapse: collapse; background: #0b0f19; border-radius: 8px; overflow: hidden; }
     th, td { padding: 10px 12px; text-align: left; border-bottom: 1px solid #1f2937; font-size: 0.86rem; }
-    th { background: #1f2937; color: #34d399; }
-    .sym-link { color: #f8fafc; text-decoration: none; font-weight: 700; }
+    th { background: #1f2937; color: #38bdf8; }
+    .sym-link { color: #34d399; text-decoration: none; font-weight: 700; }
+    .sym-link:hover { text-decoration: underline; }
     .empty { text-align: center; padding: 24px; color: #9ca3af; }
+    .toast {
+      position: fixed; bottom: 20px; right: 20px; background: #10b981; color: #052e16;
+      padding: 14px 20px; border-radius: 10px; font-weight: 700; font-size: 0.95rem;
+      box-shadow: 0 10px 25px rgba(0,0,0,0.6); display: none; z-index: 9999;
+    }
   </style>
 </head>
 <body>
   <div class="wrap">
     <div class="box">
       <div class="box-header">
-        <h2>V1 Sniper — Strict Criteria (1H &amp; 1D Trend Up • 1H HA Grn • 1H RSI 51–56 • 30m Pre-check • Volume Surge • Age &gt;75 Days)</h2>
+        <h2>1H Bullish Divergence (Clean Price &amp; RSI Trendlines • 1H RSI 25–40 • 30m RSI &gt; 1H RSI)</h2>
         <div class="controls">
-          <button id="btnStart" class="btn-start" onclick="control('start')">Start V1</button>
-          <button id="btnStop" class="btn-stop" onclick="control('stop')" disabled>Stop V1</button>
+          <button id="btnSound" class="btn-sound" onclick="enableSound()">Enable Sound Alert</button>
+          <button id="btnStart" class="btn-start" onclick="control('start')">Start Divergence</button>
+          <button id="btnStop" class="btn-stop" onclick="control('stop')" disabled>Stop Divergence</button>
           <button id="btnClear" class="btn-clear" onclick="clearSignals()">Clear</button>
         </div>
       </div>
-      <div class="meta" id="statusBox">Loading V1 status...</div>
+      <div class="meta" id="statusBox">Loading status...</div>
       <table>
         <thead>
-          <tr><th>Symbol</th><th>Price</th><th>1H RSI</th><th>30m RSI</th><th>Detected (PKT)</th></tr>
+          <tr>
+            <th>Symbol</th>
+            <th>Price ($)</th>
+            <th>1H RSI (Prev &rarr; Now)</th>
+            <th>30m RSI</th>
+            <th>Lows (Prev &rarr; Now)</th>
+            <th>Candles</th>
+            <th>Detected (PKT)</th>
+          </tr>
         </thead>
         <tbody id="rows">
-          <tr><td colspan="5" class="empty">Click "Start V1" to begin sniper mode.</td></tr>
+          <tr><td colspan="7" class="empty">Click "Start Divergence" to begin scanning.</td></tr>
         </tbody>
       </table>
     </div>
   </div>
+
+  <div id="toast" class="toast"></div>
+
   <script>
+    let knownSignals = new Set();
+    let isFirstLoad = true;
+    let audioCtx = null;
+
+    function playBeep() {
+      try {
+        if (!audioCtx) {
+          audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        }
+        if (audioCtx.state === 'suspended') {
+          audioCtx.resume();
+        }
+        // Double alert beep
+        [0, 0.22].forEach(delay => {
+          const osc = audioCtx.createOscillator();
+          const gain = audioCtx.createGain();
+          osc.type = 'sine';
+          osc.frequency.setValueAtTime(880, audioCtx.currentTime + delay);
+          gain.gain.setValueAtTime(0.3, audioCtx.currentTime + delay);
+          gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + delay + 0.18);
+          osc.connect(gain);
+          gain.connect(audioCtx.destination);
+          osc.start(audioCtx.currentTime + delay);
+          osc.stop(audioCtx.currentTime + delay + 0.18);
+        });
+      } catch (e) {}
+    }
+
+    function enableSound() {
+      playBeep();
+      if ("Notification" in window && Notification.permission !== "granted") {
+        Notification.requestPermission();
+      }
+      const btn = document.getElementById('btnSound');
+      btn.textContent = "Alert Sound Active";
+      btn.style.background = "#34d399";
+    }
+
+    function showAlert(signal) {
+      playBeep();
+      const msg = `NEW BULLISH DIVERGENCE: ${signal.symbol} @ $${signal.price} (1H RSI: ${signal.rsi_now})`;
+      
+      // On-screen popup toast
+      const toast = document.getElementById('toast');
+      toast.textContent = msg;
+      toast.style.display = 'block';
+      setTimeout(() => { toast.style.display = 'none'; }, 7000);
+
+      // Browser desktop notification
+      if ("Notification" in window && Notification.permission === "granted") {
+        new Notification("Freedom With Ahmii Alert", { body: msg });
+      }
+    }
+
     async function control(action) {
+      enableSound();
       document.getElementById('btnStart').disabled = true;
       document.getElementById('btnStop').disabled = true;
-      await fetch('/api/v1/' + action, { method: 'POST' });
+      await fetch('/api/div/' + action, { method: 'POST' });
       await updateUI();
     }
+
     async function clearSignals() {
-      await fetch('/api/v1/clear', { method: 'POST' });
+      await fetch('/api/div/clear', { method: 'POST' });
+      knownSignals.clear();
       await updateUI();
     }
+
     async function updateUI() {
       try {
-        const res = await fetch('/api/v1/signals');
+        const res = await fetch('/api/div/signals');
         const data = await res.json();
         const st = data.status || {};
         const signals = data.signals || [];
@@ -461,19 +590,34 @@ def dashboard() -> str:
         document.getElementById('btnStart').disabled = running;
         document.getElementById('btnStop').disabled = !running;
         document.getElementById('statusBox').textContent =
-          `Status: ${running ? 'SNIPING' : 'STOPPED'} | Pairs Scanned: ${st.scanned_pairs || 0}/${st.total_pairs || 0} | Signals: ${st.total_signals || 0} | Info: ${st.last_scan_pkt || ''}`;
+          `Status: ${running ? 'SCANNING' : 'STOPPED'} | Pairs: ${st.scanned_pairs || 0}/${st.total_pairs || 0} | Signals: ${st.total_signals || 0} | ${st.last_scan_pkt || ''}`;
+
+        // Check for brand new signals to trigger alert
+        signals.forEach(s => {
+          const sigKey = `${s.symbol}_${s.detected_at}`;
+          if (!knownSignals.has(sigKey)) {
+            knownSignals.add(sigKey);
+            if (!isFirstLoad) {
+              showAlert(s);
+            }
+          }
+        });
+        isFirstLoad = false;
 
         const tbody = document.getElementById('rows');
         if (!signals.length) {
-          tbody.innerHTML = `<tr><td colspan="5" class="empty">${running ? 'Scanning for high-conviction sniper entries...' : 'Stopped.'}</td></tr>`;
+          tbody.innerHTML = `<tr><td colspan="7" class="empty">${running ? 'Scanning Spot USDT pairs for 1H Bullish Divergence...' : 'Stopped.'}</td></tr>`;
           return;
         }
+
         tbody.innerHTML = signals.map(s => `
           <tr>
             <td><a class="sym-link" href="https://www.tradingview.com/chart/?symbol=BINANCE:${s.symbol}" target="_blank">${s.symbol} &#8599;</a></td>
             <td>$${s.price}</td>
-            <td><strong>${s.rsi_1h}</strong></td>
+            <td>${s.rsi_prev} &rarr; <strong>${s.rsi_now}</strong></td>
             <td><strong>${s.rsi_30m}</strong></td>
+            <td>${s.low_prev} &rarr; ${s.low_now}</td>
+            <td>${s.candles} candles</td>
             <td>${s.detected_at}</td>
           </tr>
         `).join('');
@@ -481,9 +625,9 @@ def dashboard() -> str:
         document.getElementById('statusBox').textContent = 'Error connecting to server.';
       }
     }
+
     updateUI();
-    setInterval(updateUI, 5000);
+    setInterval(updateUI, 4000);
   </script>
 </body>
-</html>
-"""
+</html>"""
