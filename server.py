@@ -5,7 +5,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import numpy as np
 import pandas as pd
@@ -25,6 +25,8 @@ MAX_SYMBOLS = int(os.getenv("MAX_SYMBOLS", "0"))  # 0 = All Spot USDT pairs
 SCAN_WORKERS = int(os.getenv("SCAN_WORKERS", "6"))
 SYMBOL_CACHE_TTL_SEC = int(os.getenv("SYMBOL_CACHE_TTL_SEC", "900"))
 ALLOW_STOCK_BUSDT = os.getenv("ALLOW_STOCK_BUSDT", "false").lower() == "true"
+MIN_COIN_AGE_DAYS = 75
+HA_SMOOTH_LEN = 10
 PKT_TZ = timezone(timedelta(hours=5))
 
 BLOCKED_BASES = {
@@ -33,7 +35,7 @@ BLOCKED_BASES = {
 }
 LEVERAGE_SUFFIX_RE = re.compile(r"(UP|DOWN|BULL|BEAR|\d+[LS])$", re.IGNORECASE)
 
-app = FastAPI(title="Freedom With Ahmii - 1H Hidden Bullish Divergence")
+app = FastAPI(title="Freedom With Ahmii - Spot Trend + Smoothed HA Scanner")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -46,12 +48,16 @@ _symbol_cache_lock = threading.Lock()
 _cached_symbols: List[str] = []
 _cached_symbols_ts: float = 0.0
 
-_stop_div = threading.Event()
-_thread_div: Optional[threading.Thread] = None
-_div_signals_map: Dict[str, Dict[str, Any]] = {}
-_div_status: Dict[str, Any] = {
+_meta_cache_lock = threading.Lock()
+_verified_old_symbols: Set[str] = set()
+_too_new_symbols: Set[str] = set()
+
+_stop_scanner = threading.Event()
+_thread_scanner: Optional[threading.Thread] = None
+_signals_map: Dict[str, Dict[str, Any]] = {}
+_scanner_status: Dict[str, Any] = {
     "is_running": False,
-    "last_scan_pkt": "Stopped (Click 'Start Divergence')",
+    "last_scan_pkt": "Stopped (Click 'Start Scanner')",
     "scanned_pairs": 0,
     "total_pairs": 0,
     "total_signals": 0,
@@ -86,6 +92,30 @@ def calculate_rsi(series: pd.Series, period: int = 14) -> pd.Series:
     rs = avg_gain / avg_loss.replace(0, np.nan)
     rsi = 100.0 - (100.0 / (1.0 + rs))
     return rsi.fillna(50.0)
+
+
+def is_smoothed_heikin_ashi_green(df: pd.DataFrame, smooth_len: int = HA_SMOOTH_LEN) -> bool:
+    if df is None or df.empty or len(df) < (smooth_len * 2 + 5):
+        return False
+
+    o = df["open"].ewm(span=smooth_len, adjust=False).mean().to_numpy(dtype=float)
+    h = df["high"].ewm(span=smooth_len, adjust=False).mean().to_numpy(dtype=float)
+    l = df["low"].ewm(span=smooth_len, adjust=False).mean().to_numpy(dtype=float)
+    c = df["close"].ewm(span=smooth_len, adjust=False).mean().to_numpy(dtype=float)
+
+    n = len(df)
+    ha_close = (o + h + l + c) / 4.0
+    ha_open = np.empty(n, dtype=float)
+    ha_open[0] = (o[0] + c[0]) / 2.0
+    for i in range(1, n):
+        ha_open[i] = (ha_open[i - 1] + ha_close[i - 1]) / 2.0
+
+    ha_open_smooth = pd.Series(ha_open).ewm(span=smooth_len, adjust=False).mean().iloc[-1]
+    ha_close_smooth = pd.Series(ha_close).ewm(span=smooth_len, adjust=False).mean().iloc[-1]
+
+    if not (math.isfinite(ha_open_smooth) and math.isfinite(ha_close_smooth)):
+        return False
+    return bool(ha_close_smooth >= ha_open_smooth)
 
 
 def _spot_get(
@@ -166,275 +196,200 @@ def get_all_spot_usdt_symbols(session: requests.Session) -> List[str]:
     return symbols
 
 
-# ==================== HIDDEN BULLISH DIVERGENCE LOGIC ====================
-def _segments_intersect(
-    p1: Tuple[float, float],
-    p2: Tuple[float, float],
-    q1: Tuple[float, float],
-    q2: Tuple[float, float],
-) -> bool:
-    def orient(a: Tuple[float, float], b: Tuple[float, float], c: Tuple[float, float]) -> float:
-        return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+# ==================== SCANNER LOGIC ====================
+def _check_coin_age_and_1d_trend(
+    session: requests.Session,
+    symbol: str,
+) -> Tuple[bool, bool, float]:
+    df_1d = fetch_klines(session, symbol, "1d", limit=100)
+    if df_1d is None or df_1d.empty or len(df_1d) < MIN_COIN_AGE_DAYS:
+        with _meta_cache_lock:
+            _too_new_symbols.add(symbol)
+        return False, False, 0.0
 
-    o1 = orient(p1, p2, q1)
-    o2 = orient(p1, p2, q2)
-    o3 = orient(q1, q2, p1)
-    o4 = orient(q1, q2, p2)
-    return (o1 * o2 < 0) and (o3 * o4 < 0)
+    with _meta_cache_lock:
+        _verified_old_symbols.add(symbol)
 
+    close_1d = df_1d["close"]
+    ema20_1d = float(close_1d.ewm(span=20, adjust=False).mean().iloc[-1])
+    ema50_1d = float(close_1d.ewm(span=50, adjust=False).mean().iloc[-1])
+    curr_close_1d = float(close_1d.iloc[-1])
+    rsi_1d = float(calculate_rsi(close_1d, 14).iloc[-1])
 
-def _is_clean_price_trendline(
-    opens: np.ndarray,
-    closes: np.ndarray,
-    lows: np.ndarray,
-    idx1: int,
-    idx2: int,
-    y1: float,
-    y2: float,
-) -> bool:
-    if idx2 - idx1 < 2:
-        return True
+    if not all(math.isfinite(v) for v in (ema20_1d, ema50_1d, curr_close_1d, rsi_1d)):
+        return True, False, 0.0
 
-    span = float(idx2 - idx1)
-    min_endpoint = min(y1, y2)
-    for i in range(idx1 + 1, idx2):
-        t = (i - idx1) / span
-        if lows[i] < min_endpoint:
-            return False
-
-        line_price_i = y1 + (y2 - y1) * t
-        body_bot_i = min(opens[i], closes[i])
-        body_top_i = max(opens[i], closes[i])
-
-        if body_bot_i <= line_price_i <= body_top_i:
-            return False
-        if _segments_intersect(
-            (float(i - 1), float(closes[i - 1])),
-            (float(i), float(closes[i])),
-            (float(idx1), y1),
-            (float(idx2), y2),
-        ):
-            return False
-    return True
-
-
-def _is_clean_rsi_trendline(
-    rsi_series: np.ndarray,
-    idx1: int,
-    idx2: int,
-    r1: float,
-    r2: float,
-) -> bool:
-    if idx2 - idx1 < 2:
-        return True
-
-    span = float(idx2 - idx1)
-    for i in range(idx1 + 1, idx2):
-        t = (i - idx1) / span
-        line_rsi_i = r1 + (r2 - r1) * t
-        if np.isnan(rsi_series[i]) or rsi_series[i] < (line_rsi_i - 0.3):
-            return False
-        if _segments_intersect(
-            (float(i - 1), float(rsi_series[i - 1])),
-            (float(i), float(rsi_series[i])),
-            (float(idx1), r1),
-            (float(idx2), r2),
-        ):
-            return False
-    return True
-
-
-def _find_1h_hidden_bullish(
-    df_1h: pd.DataFrame,
-    df_30m: pd.DataFrame,
-    min_bars: int = 3,
-    max_bars: int = 200,
-    rsi_min: float = 25.0,
-    rsi_max: float = 48.0,
-) -> Optional[Dict[str, Any]]:
-    if df_1h is None or df_1h.empty or len(df_1h) < 30:
-        return None
-    if df_30m is None or df_30m.empty or len(df_30m) < 20:
-        return None
-
-    rsi_1h_s = calculate_rsi(df_1h["close"], 14)
-    rsi_30m_s = calculate_rsi(df_30m["close"], 14)
-
-    opens = df_1h["open"].to_numpy(dtype=float)
-    lows = df_1h["low"].to_numpy(dtype=float)
-    closes = df_1h["close"].to_numpy(dtype=float)
-    rsis = rsi_1h_s.to_numpy(dtype=float)
-
-    live_idx = len(df_1h) - 1
-    rsi_30m_now = float(rsi_30m_s.iloc[-1])
-
-    curr_low = float(lows[live_idx])
-    curr_close = float(closes[live_idx])
-    curr_rsi = float(rsis[live_idx])
-
-    if not all(math.isfinite(v) for v in (curr_low, curr_close, curr_rsi, rsi_30m_now)):
-        return None
-
-    if not (rsi_min <= curr_rsi <= rsi_max):
-        return None
-    if not (rsi_30m_now > curr_rsi):
-        return None
-
-    start_idx = max(1, live_idx - max_bars)
-    end_idx = live_idx - min_bars
-
-    for prev_idx in range(end_idx, start_idx - 1, -1):
-        if np.isnan(rsis[prev_idx]):
-            continue
-
-        prev_low = float(lows[prev_idx])
-        prev_rsi = float(rsis[prev_idx])
-
-        left_ok = prev_idx == 0 or prev_low <= lows[prev_idx - 1]
-        right_ok = prev_low <= lows[prev_idx + 1]
-        if not (left_ok and right_ok):
-            continue
-
-        # HIDDEN BULLISH DIVERGENCE:
-        # Price makes a Higher Low (curr_low > prev_low)
-        # RSI makes a Lower Low (curr_rsi < prev_rsi)
-        if not (curr_low > prev_low and curr_rsi < prev_rsi):
-            continue
-
-        if not _is_clean_price_trendline(opens, closes, lows, prev_idx, live_idx, prev_low, curr_low):
-            continue
-        if not _is_clean_rsi_trendline(rsis, prev_idx, live_idx, prev_rsi, curr_rsi):
-            continue
-
-        return {
-            "type": "HIDDEN_BULLISH",
-            "price": f"{curr_close:.8f}".rstrip("0").rstrip("."),
-            "rsi_now": f"{curr_rsi:.1f}",
-            "rsi_prev": f"{prev_rsi:.1f}",
-            "rsi_30m": f"{rsi_30m_now:.1f}",
-            "low_now": f"{curr_low:.8f}".rstrip("0").rstrip("."),
-            "low_prev": f"{prev_low:.8f}".rstrip("0").rstrip("."),
-            "candles": int(live_idx - prev_idx),
-        }
-
-    return None
+    is_1d_up = (curr_close_1d > ema20_1d > ema50_1d) and (rsi_1d > 50.0)
+    return True, is_1d_up, rsi_1d
 
 
 def scan_and_report_symbol(symbol: str) -> None:
-    if _stop_div.is_set() or not is_allowed_spot_usdt_symbol(symbol):
+    if _stop_scanner.is_set():
         return
+
+    with _meta_cache_lock:
+        if symbol in _too_new_symbols:
+            return
+
     try:
         with requests.Session() as session:
-            session.headers.update({"User-Agent": "FreedomWithAhmiiWeb/HIDDEN_BULL"})
-            df_1h = fetch_klines(session, symbol, "1h", limit=250)
-            time.sleep(0.04)
-            df_30m = fetch_klines(session, symbol, "30m", limit=100)
+            session.headers.update({"User-Agent": "FreedomWithAhmiiWeb/TREND_HA"})
 
-            sig = _find_1h_hidden_bullish(df_1h, df_30m)
-            if not sig:
+            # 1) Check Coin Age & 1D Trend UP
+            is_old, is_1d_up, rsi_1d = _check_coin_age_and_1d_trend(session, symbol)
+            if not is_old or not is_1d_up:
+                return
+
+            time.sleep(0.04)
+
+            # 2) Fetch 1H and 30m klines
+            df_1h = fetch_klines(session, symbol, "1h", limit=120)
+            time.sleep(0.04)
+            df_30m = fetch_klines(session, symbol, "30m", limit=120)
+
+            if df_1h is None or df_1h.empty or len(df_1h) < 55:
+                return
+            if df_30m is None or df_30m.empty or len(df_30m) < 30:
+                return
+
+            # 3) 1H Trend UP check
+            close_1h = df_1h["close"]
+            ema20_1h = float(close_1h.ewm(span=20, adjust=False).mean().iloc[-1])
+            ema50_1h = float(close_1h.ewm(span=50, adjust=False).mean().iloc[-1])
+            curr_close = float(close_1h.iloc[-1])
+
+            if not (curr_close > ema20_1h > ema50_1h):
+                return
+
+            # 4) RSI Conditions: 1H RSI 53–56 & 30m RSI > 1H RSI
+            rsi_1h_s = calculate_rsi(close_1h, 14)
+            rsi_30m_s = calculate_rsi(df_30m["close"], 14)
+
+            curr_rsi_1h = float(rsi_1h_s.iloc[-1])
+            curr_rsi_30m = float(rsi_30m_s.iloc[-1])
+
+            if not all(math.isfinite(v) for v in (curr_rsi_1h, curr_rsi_30m, curr_close)):
+                return
+
+            if not (53.0 <= curr_rsi_1h <= 56.0):
+                return
+            if not (curr_rsi_30m > curr_rsi_1h):
+                return
+
+            # 5) Smoothed Heikin Ashi GREEN on BOTH 1H and 30m
+            if not is_smoothed_heikin_ashi_green(df_1h, HA_SMOOTH_LEN):
+                return
+            if not is_smoothed_heikin_ashi_green(df_30m, HA_SMOOTH_LEN):
                 return
 
             now_dt = datetime.now(timezone.utc)
-            sig["symbol"] = symbol
-            sig["detected_at"] = format_pkt_time(now_dt)
-            sig["created_ts"] = float(now_dt.timestamp())
+            sig = {
+                "symbol": symbol,
+                "price": f"{curr_close:.8f}".rstrip("0").rstrip("."),
+                "rsi_1d": f"{rsi_1d:.1f}",
+                "rsi_1h": f"{curr_rsi_1h:.1f}",
+                "rsi_30m": f"{curr_rsi_30m:.1f}",
+                "ha_status": "1H & 30m GREEN",
+                "detected_at": format_pkt_time(now_dt),
+                "created_ts": float(now_dt.timestamp()),
+            }
 
             with _state_lock:
-                _div_signals_map[symbol] = sig
-                _div_status["total_signals"] = len(_div_signals_map)
+                _signals_map[symbol] = sig
+                _scanner_status["total_signals"] = len(_signals_map)
     except Exception:
         pass
     finally:
         with _state_lock:
-            if not _stop_div.is_set():
-                _div_status["scanned_pairs"] += 1
+            if not _stop_scanner.is_set():
+                _scanner_status["scanned_pairs"] += 1
 
 
-def div_loop() -> None:
+def scanner_loop() -> None:
     try:
-        while not _stop_div.is_set():
+        while not _stop_scanner.is_set():
             with requests.Session() as session:
-                session.headers.update({"User-Agent": "FreedomWithAhmiiWeb/HIDDEN_BULL"})
+                session.headers.update({"User-Agent": "FreedomWithAhmiiWeb/TREND_HA"})
                 symbols = get_all_spot_usdt_symbols(session)
 
             total = len(symbols)
             with _state_lock:
-                _div_status["total_pairs"] = total
-                _div_status["scanned_pairs"] = 0
-                _div_status["last_scan_pkt"] = f"Scanning {total} Spot USDT pairs..."
+                _scanner_status["total_pairs"] = total
+                _scanner_status["scanned_pairs"] = 0
+                _scanner_status["last_scan_pkt"] = f"Scanning {total} Spot USDT pairs..."
 
             with ThreadPoolExecutor(max_workers=SCAN_WORKERS) as executor:
                 futures = {executor.submit(scan_and_report_symbol, sym): sym for sym in symbols}
                 for fut in as_completed(futures):
-                    if _stop_div.is_set():
+                    if _stop_scanner.is_set():
                         break
 
-            if not _stop_div.is_set():
+            if not _stop_scanner.is_set():
                 now_pkt = format_pkt_time(datetime.now(timezone.utc))
                 with _state_lock:
-                    _div_status["scanned_pairs"] = total
-                    _div_status["last_scan_pkt"] = f"Cycle done ({now_pkt}) — waiting {SCAN_INTERVAL_SEC}s"
+                    _scanner_status["scanned_pairs"] = total
+                    _scanner_status["last_scan_pkt"] = f"Cycle done ({now_pkt}) — waiting {SCAN_INTERVAL_SEC}s"
 
-            if SCAN_INTERVAL_SEC > 0 and not _stop_div.is_set():
-                _stop_div.wait(SCAN_INTERVAL_SEC)
+            if SCAN_INTERVAL_SEC > 0 and not _stop_scanner.is_set():
+                _stop_scanner.wait(SCAN_INTERVAL_SEC)
     except Exception as exc:
         with _state_lock:
-            _div_status["last_scan_pkt"] = f"Error: {exc}"
+            _scanner_status["last_scan_pkt"] = f"Error: {exc}"
     finally:
         with _state_lock:
-            _div_status["is_running"] = False
-            if not _div_status["last_scan_pkt"].startswith("Error:"):
-                _div_status["last_scan_pkt"] = "Stopped"
+            _scanner_status["is_running"] = False
+            if not _scanner_status["last_scan_pkt"].startswith("Error:"):
+                _scanner_status["last_scan_pkt"] = "Stopped"
 
 
 # ==================== API ENDPOINTS ====================
 @app.on_event("shutdown")
 def on_shutdown() -> None:
-    _stop_div.set()
+    _stop_scanner.set()
 
 
-@app.post("/api/div/start")
-def start_div() -> JSONResponse:
-    global _thread_div
+@app.post("/api/scan/start")
+def start_scan() -> JSONResponse:
+    global _thread_scanner
     with _state_lock:
-        if _thread_div is not None and _thread_div.is_alive():
+        if _thread_scanner is not None and _thread_scanner.is_alive():
             return JSONResponse({"ok": True, "message": "Scanner already running"})
-        _stop_div.clear()
-        _div_status["is_running"] = True
-        _div_status["scanned_pairs"] = 0
-        _div_status["last_scan_pkt"] = "Starting 1H Hidden Bullish scan..."
-        _thread_div = threading.Thread(target=div_loop, daemon=True)
-        _thread_div.start()
-    return JSONResponse({"ok": True, "message": "Hidden Bullish Scanner started"})
+        _stop_scanner.clear()
+        _scanner_status["is_running"] = True
+        _scanner_status["scanned_pairs"] = 0
+        _scanner_status["last_scan_pkt"] = "Starting Trend + Smoothed HA scan..."
+        _thread_scanner = threading.Thread(target=scanner_loop, daemon=True)
+        _thread_scanner.start()
+    return JSONResponse({"ok": True, "message": "Scanner started"})
 
 
-@app.post("/api/div/stop")
-def stop_div() -> JSONResponse:
+@app.post("/api/scan/stop")
+def stop_scan() -> JSONResponse:
     with _state_lock:
-        _stop_div.set()
-        _div_status["is_running"] = False
-        _div_status["last_scan_pkt"] = "Stopping..."
-    return JSONResponse({"ok": True, "message": "Hidden Bullish Scanner stopped"})
+        _stop_scanner.set()
+        _scanner_status["is_running"] = False
+        _scanner_status["last_scan_pkt"] = "Stopping..."
+    return JSONResponse({"ok": True, "message": "Scanner stopped"})
 
 
-@app.post("/api/div/clear")
-def clear_div() -> JSONResponse:
+@app.post("/api/scan/clear")
+def clear_signals() -> JSONResponse:
     with _state_lock:
-        _div_signals_map.clear()
-        _div_status["total_signals"] = 0
+        _signals_map.clear()
+        _scanner_status["total_signals"] = 0
     return JSONResponse({"ok": True, "message": "Signals cleared"})
 
 
-@app.get("/api/div/signals")
-def get_div_signals() -> JSONResponse:
+@app.get("/api/scan/signals")
+def get_signals() -> JSONResponse:
     with _state_lock:
         signals = sorted(
-            _div_signals_map.values(),
+            _signals_map.values(),
             key=lambda x: x.get("created_ts", 0.0),
             reverse=True,
         )
         return JSONResponse({
-            "status": dict(_div_status),
+            "status": dict(_scanner_status),
             "signals": signals,
         })
 
@@ -452,13 +407,13 @@ def dashboard() -> str:
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Freedom With Ahmii — 1H Hidden Bullish Divergence</title>
+  <title>Freedom With Ahmii — Spot Trend + Smoothed HA Scanner</title>
   <style>
     body { font-family: system-ui, sans-serif; background: #0b0f19; color: #e5e7eb; margin: 0; padding: 18px; min-height: 100vh; }
     .wrap { max-width: 1250px; margin: 0 auto; }
     .box { background: #111827; border: 1px solid #1f2937; border-radius: 12px; padding: 16px; margin-bottom: 24px; }
     .box-header { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 12px; flex-wrap: wrap; }
-    h2 { font-size: 1.08rem; margin: 0; color: #38bdf8; }
+    h2 { font-size: 1.08rem; margin: 0; color: #34d399; }
     .controls { display: flex; gap: 8px; flex-wrap: wrap; }
     button { border: none; padding: 8px 14px; border-radius: 8px; font-weight: 700; cursor: pointer; font-size: 0.84rem; }
     .btn-start { background: #10b981; color: #052e16; }
@@ -469,7 +424,7 @@ def dashboard() -> str:
     .meta { font-size: 0.84rem; color: #9ca3af; background: #0b0f19; padding: 10px 12px; border-radius: 8px; border: 1px solid #1f2937; margin-bottom: 12px; }
     table { width: 100%; border-collapse: collapse; background: #0b0f19; border-radius: 8px; overflow: hidden; }
     th, td { padding: 10px 12px; text-align: left; border-bottom: 1px solid #1f2937; font-size: 0.86rem; }
-    th { background: #1f2937; color: #38bdf8; }
+    th { background: #1f2937; color: #34d399; }
     .sym-link { color: #34d399; text-decoration: none; font-weight: 700; }
     .sym-link:hover { text-decoration: underline; }
     .empty { text-align: center; padding: 24px; color: #9ca3af; }
@@ -484,11 +439,11 @@ def dashboard() -> str:
   <div class="wrap">
     <div class="box">
       <div class="box-header">
-        <h2>1H Hidden Bullish Divergence (Price Higher Low &amp; RSI Lower Low • 30m RSI &gt; 1H RSI)</h2>
+        <h2>Spot USDT Trend + Smoothed HA Scan (1H &amp; 1D UP • 1H RSI 53–56 • 30m RSI &gt; 1H RSI)</h2>
         <div class="controls">
           <button id="btnSound" class="btn-sound" onclick="enableSound()">Enable Sound Alert</button>
-          <button id="btnStart" class="btn-start" onclick="control('start')">Start Divergence</button>
-          <button id="btnStop" class="btn-stop" onclick="control('stop')" disabled>Stop Divergence</button>
+          <button id="btnStart" class="btn-start" onclick="control('start')">Start Scanner</button>
+          <button id="btnStop" class="btn-stop" onclick="control('stop')" disabled>Stop Scanner</button>
           <button id="btnClear" class="btn-clear" onclick="clearSignals()">Clear</button>
         </div>
       </div>
@@ -498,15 +453,15 @@ def dashboard() -> str:
           <tr>
             <th>Symbol</th>
             <th>Price ($)</th>
-            <th>1H RSI (Prev &rarr; Now)</th>
+            <th>1D RSI</th>
+            <th>1H RSI</th>
             <th>30m RSI</th>
-            <th>Lows (Prev &rarr; Now)</th>
-            <th>Candles</th>
+            <th>Smoothed HA</th>
             <th>Detected (PKT)</th>
           </tr>
         </thead>
         <tbody id="rows">
-          <tr><td colspan="7" class="empty">Click "Start Divergence" to begin scanning.</td></tr>
+          <tr><td colspan="7" class="empty">Click "Start Scanner" to begin scanning.</td></tr>
         </tbody>
       </table>
     </div>
@@ -554,7 +509,7 @@ def dashboard() -> str:
 
     function showAlert(signal) {
       playBeep();
-      const msg = `NEW HIDDEN BULLISH: ${signal.symbol} @ $${signal.price} (1H RSI: ${signal.rsi_now})`;
+      const msg = `SIGNAL DETECTED: ${signal.symbol} @ $${signal.price} (1H RSI: ${signal.rsi_1h})`;
       const toast = document.getElementById('toast');
       toast.textContent = msg;
       toast.style.display = 'block';
@@ -569,19 +524,19 @@ def dashboard() -> str:
       enableSound();
       document.getElementById('btnStart').disabled = true;
       document.getElementById('btnStop').disabled = true;
-      await fetch('/api/div/' + action, { method: 'POST' });
+      await fetch('/api/scan/' + action, { method: 'POST' });
       await updateUI();
     }
 
     async function clearSignals() {
-      await fetch('/api/div/clear', { method: 'POST' });
+      await fetch('/api/scan/clear', { method: 'POST' });
       knownSignals.clear();
       await updateUI();
     }
 
     async function updateUI() {
       try {
-        const res = await fetch('/api/div/signals');
+        const res = await fetch('/api/scan/signals');
         const data = await res.json();
         const st = data.status || {};
         const signals = data.signals || [];
@@ -605,7 +560,7 @@ def dashboard() -> str:
 
         const tbody = document.getElementById('rows');
         if (!signals.length) {
-          tbody.innerHTML = `<tr><td colspan="7" class="empty">${running ? 'Scanning Spot USDT pairs for 1H Hidden Bullish...' : 'Stopped.'}</td></tr>`;
+          tbody.innerHTML = `<tr><td colspan="7" class="empty">${running ? 'Scanning Spot USDT pairs for Trend + Smoothed HA Green...' : 'Stopped.'}</td></tr>`;
           return;
         }
 
@@ -613,10 +568,10 @@ def dashboard() -> str:
           <tr>
             <td><a class="sym-link" href="https://www.tradingview.com/chart/?symbol=BINANCE:${s.symbol}" target="_blank">${s.symbol} &#8599;</a></td>
             <td>$${s.price}</td>
-            <td>${s.rsi_prev} &rarr; <strong>${s.rsi_now}</strong></td>
+            <td>${s.rsi_1d}</td>
+            <td><strong>${s.rsi_1h}</strong></td>
             <td><strong>${s.rsi_30m}</strong></td>
-            <td>${s.low_prev} &rarr; ${s.low_now}</td>
-            <td>${s.candles} candles</td>
+            <td>${s.ha_status}</td>
             <td>${s.detected_at}</td>
           </tr>
         `).join('');
