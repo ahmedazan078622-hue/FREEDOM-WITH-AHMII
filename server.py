@@ -11,6 +11,8 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 import numpy as np
 import pandas as pd
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 import uvicorn
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -18,12 +20,12 @@ from fastapi.responses import HTMLResponse, JSONResponse
 
 # ==================== CONFIGURATION ====================
 SPOT_APIS = [
-    "https://api.binance.com",
     "https://data-api.binance.vision",
+    "https://api.binance.com",
 ]
-SCAN_INTERVAL_SEC = int(os.getenv("SCAN_INTERVAL_SEC", "10"))
+SCAN_INTERVAL_SEC = int(os.getenv("SCAN_INTERVAL_SEC", "15"))
 MAX_SYMBOLS = int(os.getenv("MAX_SYMBOLS", "0"))  # 0 = All Spot USDT pairs
-SCAN_WORKERS = int(os.getenv("SCAN_WORKERS", "6"))
+SCAN_WORKERS = int(os.getenv("SCAN_WORKERS", "4"))  # Safe worker count to avoid Binance 429 ban
 SYMBOL_CACHE_TTL_SEC = int(os.getenv("SYMBOL_CACHE_TTL_SEC", "900"))
 ALLOW_STOCK_BUSDT = os.getenv("ALLOW_STOCK_BUSDT", "false").lower() == "true"
 MIN_COIN_AGE_DAYS = 75
@@ -36,7 +38,25 @@ BLOCKED_BASES = {
 }
 LEVERAGE_SUFFIX_RE = re.compile(r"(UP|DOWN|BULL|BEAR|\d+[LS])$", re.IGNORECASE)
 
-# --- Shared State & Locks ---
+# ==================== HTTP SESSION POOL ====================
+def create_http_session() -> requests.Session:
+    session = requests.Session()
+    retries = Retry(
+        total=2,
+        backoff_factor=0.5,
+        status_forcelist=[429, 500, 502, 503, 504],
+        allowed_methods=["GET"],
+    )
+    adapter = HTTPAdapter(pool_connections=20, pool_maxsize=20, max_retries=retries)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    session.headers.update({"User-Agent": "FreedomWithAhmiiScanner/2.0"})
+    return session
+
+
+_shared_session = create_http_session()
+
+# ==================== SHARED STATE & LOCKS ====================
 _symbol_cache_lock = threading.Lock()
 _cached_symbols: List[str] = []
 _cached_symbols_ts: float = 0.0
@@ -79,6 +99,7 @@ async def lifespan(_: FastAPI):
     finally:
         _stop_trend.set()
         _stop_div.set()
+        _shared_session.close()
 
 
 app = FastAPI(
@@ -153,15 +174,17 @@ def is_smoothed_heikin_ashi_green(df: pd.DataFrame, smooth_len: int = HA_SMOOTH_
 
 
 def _spot_get(
-    session: requests.Session,
     path: str,
     params: Optional[Dict[str, Any]] = None,
-    timeout: int = 15,
+    timeout: int = 12,
 ) -> Any:
     last_err: Optional[Exception] = None
     for base_url in SPOT_APIS:
         try:
-            resp = session.get(f"{base_url}{path}", params=params, timeout=timeout)
+            resp = _shared_session.get(f"{base_url}{path}", params=params, timeout=timeout)
+            if resp.status_code == 429:
+                time.sleep(1.5)
+                continue
             resp.raise_for_status()
             return resp.json()
         except Exception as exc:
@@ -173,13 +196,11 @@ def _spot_get(
 
 
 def fetch_klines(
-    session: requests.Session,
     symbol: str,
     interval: str,
     limit: int = 250,
 ) -> pd.DataFrame:
     raw = _spot_get(
-        session,
         "/api/v3/klines",
         params={"symbol": symbol, "interval": interval, "limit": limit},
         timeout=12,
@@ -198,7 +219,7 @@ def fetch_klines(
     return df
 
 
-def get_all_spot_usdt_symbols(session: requests.Session) -> List[str]:
+def get_all_spot_usdt_symbols() -> List[str]:
     global _cached_symbols, _cached_symbols_ts
     now_ts = time.time()
 
@@ -206,7 +227,7 @@ def get_all_spot_usdt_symbols(session: requests.Session) -> List[str]:
         if _cached_symbols and (now_ts - _cached_symbols_ts) < SYMBOL_CACHE_TTL_SEC:
             return list(_cached_symbols)
 
-    ex_data = _spot_get(session, "/api/v3/exchangeInfo", timeout=20)
+    ex_data = _spot_get("/api/v3/exchangeInfo", timeout=20)
     symbols: List[str] = []
     for item in (ex_data or {}).get("symbols", []):
         sym = item.get("symbol", "")
@@ -230,11 +251,8 @@ def get_all_spot_usdt_symbols(session: requests.Session) -> List[str]:
     return symbols
 
 
-def _check_coin_age_and_1d_trend(
-    session: requests.Session,
-    symbol: str,
-) -> Tuple[bool, bool, float]:
-    df_1d = fetch_klines(session, symbol, "1d", limit=150)
+def _check_coin_age_and_1d_trend(symbol: str) -> Tuple[bool, bool, float]:
+    df_1d = fetch_klines(symbol, "1d", limit=150)
     if df_1d is None or df_1d.empty or len(df_1d) < MIN_COIN_AGE_DAYS:
         with _meta_cache_lock:
             _too_new_symbols.add(symbol)
@@ -263,66 +281,64 @@ def scan_trend_symbol(symbol: str) -> None:
 
     with _meta_cache_lock:
         if symbol in _too_new_symbols:
+            with _state_lock:
+                if not _stop_trend.is_set():
+                    _trend_status["scanned_pairs"] += 1
             return
 
     try:
-        with requests.Session() as session:
-            session.headers.update({"User-Agent": "FreedomWithAhmiiWeb/TREND_HA"})
+        is_old, is_1d_up, rsi_1d = _check_coin_age_and_1d_trend(symbol)
+        if not is_old or not is_1d_up or _stop_trend.is_set():
+            return
 
-            is_old, is_1d_up, rsi_1d = _check_coin_age_and_1d_trend(session, symbol)
-            if not is_old or not is_1d_up:
-                return
+        time.sleep(0.05)
+        df_1h = fetch_klines(symbol, "1h", limit=150)
+        if df_1h is None or df_1h.empty or len(df_1h) < 55:
+            return
 
-            time.sleep(0.04)
-            df_1h = fetch_klines(session, symbol, "1h", limit=150)
-            time.sleep(0.04)
-            df_30m = fetch_klines(session, symbol, "30m", limit=120)
+        close_1h = df_1h["close"]
+        ema20_1h = float(close_1h.ewm(span=20, adjust=False).mean().iloc[-1])
+        ema50_1h = float(close_1h.ewm(span=50, adjust=False).mean().iloc[-1])
+        curr_close = float(close_1h.iloc[-1])
 
-            if df_1h is None or df_1h.empty or len(df_1h) < 55:
-                return
-            if df_30m is None or df_30m.empty or len(df_30m) < 30:
-                return
+        if not (curr_close > ema20_1h > ema50_1h):
+            return
 
-            close_1h = df_1h["close"]
-            ema20_1h = float(close_1h.ewm(span=20, adjust=False).mean().iloc[-1])
-            ema50_1h = float(close_1h.ewm(span=50, adjust=False).mean().iloc[-1])
-            curr_close = float(close_1h.iloc[-1])
+        rsi_1h = float(calculate_rsi(close_1h, 14).iloc[-1])
+        if not math.isfinite(rsi_1h) or not (53.0 <= rsi_1h <= 56.0):
+            return
 
-            if not (curr_close > ema20_1h > ema50_1h):
-                return
+        if not is_smoothed_heikin_ashi_green(df_1h, HA_SMOOTH_LEN):
+            return
 
-            rsi_1h = float(calculate_rsi(close_1h, 14).iloc[-1])
-            rsi_30m = float(calculate_rsi(df_30m["close"], 14).iloc[-1])
+        time.sleep(0.05)
+        df_30m = fetch_klines(symbol, "30m", limit=120)
+        if df_30m is None or df_30m.empty or len(df_30m) < 30:
+            return
 
-            if not all(math.isfinite(v) for v in (rsi_1h, rsi_30m, curr_close)):
-                return
+        rsi_30m = float(calculate_rsi(df_30m["close"], 14).iloc[-1])
+        if not math.isfinite(rsi_30m) or not (rsi_30m > rsi_1h):
+            return
 
-            if not (53.0 <= rsi_1h <= 56.0):
-                return
-            if not (rsi_30m > rsi_1h):
-                return
+        if not is_smoothed_heikin_ashi_green(df_30m, HA_SMOOTH_LEN):
+            return
 
-            if not is_smoothed_heikin_ashi_green(df_1h, HA_SMOOTH_LEN):
-                return
-            if not is_smoothed_heikin_ashi_green(df_30m, HA_SMOOTH_LEN):
-                return
+        now_dt = datetime.now(timezone.utc)
+        sig = {
+            "symbol": symbol,
+            "price": _fmt_num(curr_close),
+            "trend_status": "1D & 1H UP",
+            "rsi_1d": f"{rsi_1d:.1f}",
+            "rsi_1h": f"{rsi_1h:.1f}",
+            "rsi_30m": f"{rsi_30m:.1f}",
+            "ha_status": "1H & 30m GREEN",
+            "detected_at": format_pkt_time(now_dt),
+            "created_ts": float(now_dt.timestamp()),
+        }
 
-            now_dt = datetime.now(timezone.utc)
-            sig = {
-                "symbol": symbol,
-                "price": _fmt_num(curr_close),
-                "trend_status": "1D & 1H UP",
-                "rsi_1d": f"{rsi_1d:.1f}",
-                "rsi_1h": f"{rsi_1h:.1f}",
-                "rsi_30m": f"{rsi_30m:.1f}",
-                "ha_status": "1H & 30m GREEN",
-                "detected_at": format_pkt_time(now_dt),
-                "created_ts": float(now_dt.timestamp()),
-            }
-
-            with _state_lock:
-                _trend_signals_map[symbol] = sig
-                _trend_status["total_signals"] = len(_trend_signals_map)
+        with _state_lock:
+            _trend_signals_map[symbol] = sig
+            _trend_status["total_signals"] = len(_trend_signals_map)
     except Exception:
         pass
     finally:
@@ -334,10 +350,7 @@ def scan_trend_symbol(symbol: str) -> None:
 def trend_scanner_loop() -> None:
     try:
         while not _stop_trend.is_set():
-            with requests.Session() as session:
-                session.headers.update({"User-Agent": "FreedomWithAhmiiWeb/TREND_HA"})
-                symbols = get_all_spot_usdt_symbols(session)
-
+            symbols = get_all_spot_usdt_symbols()
             total = len(symbols)
             with _state_lock:
                 _trend_status["total_pairs"] = total
@@ -345,8 +358,8 @@ def trend_scanner_loop() -> None:
                 _trend_status["last_scan_pkt"] = f"Scanning {total} Spot USDT pairs..."
 
             with ThreadPoolExecutor(max_workers=SCAN_WORKERS) as executor:
-                futures = {executor.submit(scan_trend_symbol, sym): sym for sym in symbols}
-                for fut in as_completed(futures):
+                futures = [executor.submit(scan_trend_symbol, sym) for sym in symbols]
+                for _ in as_completed(futures):
                     if _stop_trend.is_set():
                         break
 
@@ -529,24 +542,30 @@ def scan_div_symbol(symbol: str) -> None:
         return
 
     try:
-        with requests.Session() as session:
-            session.headers.update({"User-Agent": "FreedomWithAhmiiWeb/1H_DIV"})
-            df_1h = fetch_klines(session, symbol, "1h", limit=250)
-            time.sleep(0.04)
-            df_30m = fetch_klines(session, symbol, "30m", limit=100)
+        df_1h = fetch_klines(symbol, "1h", limit=250)
+        if df_1h is None or df_1h.empty or len(df_1h) < 30 or _stop_div.is_set():
+            return
 
-            sig = _find_1h_bullish_divergence(df_1h, df_30m)
-            if not sig:
-                return
+        # Quick pre-filter on 1H RSI before fetching 30m klines (saves 80%+ API calls)
+        rsi_1h_last = float(calculate_rsi(df_1h["close"], 14).iloc[-1])
+        if not math.isfinite(rsi_1h_last) or not (25.0 <= rsi_1h_last <= 40.0):
+            return
 
-            now_dt = datetime.now(timezone.utc)
-            sig["symbol"] = symbol
-            sig["detected_at"] = format_pkt_time(now_dt)
-            sig["created_ts"] = float(now_dt.timestamp())
+        time.sleep(0.05)
+        df_30m = fetch_klines(symbol, "30m", limit=100)
 
-            with _state_lock:
-                _div_signals_map[symbol] = sig
-                _div_status["total_signals"] = len(_div_signals_map)
+        sig = _find_1h_bullish_divergence(df_1h, df_30m)
+        if not sig:
+            return
+
+        now_dt = datetime.now(timezone.utc)
+        sig["symbol"] = symbol
+        sig["detected_at"] = format_pkt_time(now_dt)
+        sig["created_ts"] = float(now_dt.timestamp())
+
+        with _state_lock:
+            _div_signals_map[symbol] = sig
+            _div_status["total_signals"] = len(_div_signals_map)
     except Exception:
         pass
     finally:
@@ -558,10 +577,7 @@ def scan_div_symbol(symbol: str) -> None:
 def div_scanner_loop() -> None:
     try:
         while not _stop_div.is_set():
-            with requests.Session() as session:
-                session.headers.update({"User-Agent": "FreedomWithAhmiiWeb/1H_DIV"})
-                symbols = get_all_spot_usdt_symbols(session)
-
+            symbols = get_all_spot_usdt_symbols()
             total = len(symbols)
             with _state_lock:
                 _div_status["total_pairs"] = total
@@ -569,8 +585,8 @@ def div_scanner_loop() -> None:
                 _div_status["last_scan_pkt"] = f"Scanning {total} Spot USDT pairs..."
 
             with ThreadPoolExecutor(max_workers=SCAN_WORKERS) as executor:
-                futures = {executor.submit(scan_div_symbol, sym): sym for sym in symbols}
-                for fut in as_completed(futures):
+                futures = [executor.submit(scan_div_symbol, sym) for sym in symbols]
+                for _ in as_completed(futures):
                     if _stop_div.is_set():
                         break
 
@@ -683,7 +699,7 @@ def health() -> JSONResponse:
     return JSONResponse({"ok": True})
 
 
-# ==================== WEB DASHBOARD (TWO SEPARATE BOXES) ====================
+# ==================== WEB DASHBOARD ====================
 @app.get("/", response_class=HTMLResponse)
 def dashboard() -> str:
     return """<!DOCTYPE html>
@@ -954,5 +970,5 @@ def dashboard() -> str:
 
 
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 8000))
-    uvicorn.run(app, host="0.0.0.0", port=port)
+    port = int(os.environ.get("PORT", "8000"))
+    uvicorn.run(app, host="0.0.0.0", port=port, workers=1)
